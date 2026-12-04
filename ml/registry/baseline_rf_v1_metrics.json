@@ -1,0 +1,7 @@
+{
+  "model": "baseline_rf_v1",
+  "dataset": "NSL-KDD",
+  "accuracy": 0.7758,
+  "attack_precision": 0.9689,
+  "attack_recall": 0.6262
+}
