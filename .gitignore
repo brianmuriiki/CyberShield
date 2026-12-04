@@ -6,3 +6,8 @@ ml/registry/*.joblib
 venv/
 lab/event_*.json
 lab/event_*.json
+lab/batch_demo.json
+data/
+*.db
+*.db-wal
+*.db-shm

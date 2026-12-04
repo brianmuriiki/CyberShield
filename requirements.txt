@@ -7,4 +7,5 @@ matplotlib
 jupyter
 fastapi
 uvicorn
-pytest
+pytestsqlalchemy
+alembic

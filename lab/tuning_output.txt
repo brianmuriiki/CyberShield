@@ -1,0 +1,46 @@
+Loading test file and model...
+Calibration half: 11272 rows | Final half: 11272 rows
+
+=== Calibration half: every threshold ===
+threshold  flagged  precision  recall  false_alarm_rate
+     0.05     6486      0.918   0.928             0.109
+     0.10     6062      0.919   0.868             0.101
+     0.15     5693      0.918   0.815             0.096
+     0.20     5321      0.945   0.784             0.060
+     0.25     4945      0.963   0.742             0.038
+     0.30     4720      0.964   0.709             0.035
+     0.35     4543      0.964   0.683             0.033
+     0.40     4430      0.965   0.666             0.032
+     0.45     4278      0.965   0.643             0.031
+     0.50     4144      0.965   0.623             0.030
+     0.55     3923      0.964   0.589             0.029
+     0.60     3807      0.964   0.572             0.028
+     0.65     3765      0.964   0.565             0.028
+     0.70     3739      0.963   0.561             0.028
+     0.75     3681      0.964   0.553             0.028
+     0.80     3633      0.963   0.545             0.027
+     0.85     3561      0.963   0.535             0.027
+     0.90     3431      0.966   0.517             0.024
+     0.95     3288      0.968   0.496             0.021
+
+Chosen on the calibration half: {'rate_limit_from': 0.25, 'block_from': 0.95}
+
+=== CALIBRATION half, chosen thresholds: rate_limit from 0.25, block from 0.95 ===
+tier         normal  attack  %of_normal  %of_attacks  attack_share_in_tier
+log             4670    1657       96.2         25.8                 0.262
+rate_limit        81    1576        1.7         24.6                 0.951
+temp_block       104    3184        2.1         49.6                 0.968
+
+=== FINAL half (untouched), chosen thresholds: rate_limit from 0.25, block from 0.95 ===
+tier         normal  attack  %of_normal  %of_attacks  attack_share_in_tier
+log             4714    1627       97.1         25.4                 0.257
+rate_limit        60    1556        1.2         24.2                 0.963
+temp_block        82    3233        1.7         50.4                 0.975
+
+=== FINAL half, old placeholder thresholds: rate_limit from 0.2, block from 0.8 ===
+tier         normal  attack  %of_normal  %of_attacks  attack_share_in_tier
+log             4607    1381       94.9         21.5                 0.231
+rate_limit       149    1466        3.1         22.9                 0.908
+temp_block       100    3569        2.1         55.6                 0.973
+
+Saved /home/brian_muriiki/cybershield/ml/registry/thresholds_randomforest_v1.json

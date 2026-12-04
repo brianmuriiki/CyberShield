@@ -1,0 +1,345 @@
+"""Safety layer between a risk decision and its enforcement.
+In-memory for now; Phase 4 moves this state to PostgreSQL and Redis."""
+import ipaddress
+import math
+import threading
+import time
+from collections import deque
+from dataclasses import asdict, dataclass, replace
+from datetime import datetime, timezone
+
+from core.response.policy import Decision  # noqa: F401
+
+RANK = {"log": 0, "rate_limit": 1, "temp_block": 2}
+RATE_LIMIT_MINUTES = 5
+MAX_BLOCKS_PER_MINUTE = 10      # new temporary blocks per tenant per minute
+MAX_ALLOWLIST_ENTRIES = 200
+MIN_PREFIX_V4 = 16              # refuse allowlist ranges wider than a /16
+MIN_PREFIX_V6 = 48
+AUDIT_SIZE = 1000
+APPROVAL_TTL_MINUTES = 30      # a pending approval expires after this
+DISMISS_MINUTES = 60           # after a rejection, do not ask again for this long
+
+
+def iso(ts: float) -> str:
+    return datetime.fromtimestamp(ts, timezone.utc).isoformat()
+
+
+@dataclass
+class Restriction:
+    tenant_id: str
+    system_id: str
+    source_ip: str
+    action: str
+    risk_score: int
+    reasons: list
+    created_at: float
+    expires_at: float
+    simulated: bool
+
+    def to_dict(self) -> dict:
+        data = asdict(self)
+        data["created_at"] = iso(self.created_at)
+        data["expires_at"] = iso(self.expires_at)
+        return data
+
+
+class OutputAdapter:
+    """Every enforcement method (proxy, agent, firewall, cloud) implements this."""
+    simulated = False
+
+    def enforce(self, restriction):
+        raise NotImplementedError
+
+    def revert(self, restriction):
+        raise NotImplementedError
+
+
+class SimulatedAdapter(OutputAdapter):
+    """Records what WOULD happen. Touches nothing real."""
+    simulated = True
+
+    def __init__(self):
+        self.history = deque(maxlen=1000)
+
+    def enforce(self, r):
+        self.history.append(("would_enforce", r.action, r.source_ip))
+
+    def revert(self, r):
+        self.history.append(("would_revert", r.action, r.source_ip))
+
+
+class ResponseEngine:
+    def __init__(self, adapter=None, max_blocks_per_minute=MAX_BLOCKS_PER_MINUTE):
+        self.adapter = adapter or SimulatedAdapter()
+        self.max_blocks_per_minute = max_blocks_per_minute
+        self._lock = threading.RLock()
+        self.reset()
+
+    def reset(self):
+        with self._lock:
+            self._allow = {}          # tenant -> list of networks
+            self._restrictions = {}   # (tenant, system, ip) -> Restriction
+            self._block_times = {}    # tenant -> deque of recent block times
+            self._audit = deque(maxlen=AUDIT_SIZE)
+            self._settings = {}       # tenant -> {"approve_blocks": bool}
+            self._pending = {}        # (tenant, system, ip) -> pending approval
+            self._dismissed = {}      # (tenant, system, ip) -> do not ask until
+            if hasattr(self.adapter, "history"):
+                self.adapter.history.clear()
+
+    # ---------- allowlist ----------
+    def allow_add(self, tenant_id, cidr):
+        network = ipaddress.ip_network(cidr.strip(), strict=False)
+        minimum = MIN_PREFIX_V4 if network.version == 4 else MIN_PREFIX_V6
+        if network.prefixlen < minimum:
+            raise ValueError(f"range too wide: use /{minimum} or narrower")
+        with self._lock:
+            entries = self._allow.setdefault(tenant_id, [])
+            if network not in entries:
+                if len(entries) >= MAX_ALLOWLIST_ENTRIES:
+                    raise ValueError("allowlist is full")
+                entries.append(network)
+                self._log(tenant_id, "allowlist_added", detail=str(network))
+        return str(network)
+
+    def allow_remove(self, tenant_id, cidr):
+        network = ipaddress.ip_network(cidr.strip(), strict=False)
+        with self._lock:
+            entries = self._allow.get(tenant_id, [])
+            if network in entries:
+                entries.remove(network)
+                self._log(tenant_id, "allowlist_removed", detail=str(network))
+                return True
+        return False
+
+    def allow_list(self, tenant_id):
+        with self._lock:
+            return [str(n) for n in self._allow.get(tenant_id, [])]
+
+    def _is_allowed(self, tenant_id, source_ip):
+        try:
+            ip = ipaddress.ip_address(source_ip)
+        except ValueError:
+            return False
+        return any(ip in net for net in self._allow.get(tenant_id, []))
+
+    # ---------- approvals ----------
+    def set_approval_required(self, tenant_id, required):
+        with self._lock:
+            self._settings.setdefault(tenant_id, {})["approve_blocks"] = bool(required)
+            self._log(tenant_id, "approval_setting_changed", required=bool(required))
+
+    def approval_required(self, tenant_id):
+        return self._settings.get(tenant_id, {}).get("approve_blocks", False)
+
+    def pending(self, tenant_id, now=None):
+        now = time.time() if now is None else now
+        with self._lock:
+            self._expire(now)
+            items = [dict(p, requested_at=iso(p["requested_at"]),
+                          expires_at=iso(p["expires_at"]))
+                     for key, p in self._pending.items() if key[0] == tenant_id]
+        return sorted(items, key=lambda item: item["expires_at"])
+
+    def approve(self, tenant_id, system_id, source_ip, now=None):
+        """A human approves a pending block. Returns the new restriction or None."""
+        now = time.time() if now is None else now
+        key = (tenant_id, system_id, source_ip)
+        with self._lock:
+            self._expire(now)
+            p = self._pending.get(key)
+            if p is None:
+                return None
+            if self._is_allowed(tenant_id, source_ip):
+                raise ValueError("source is on the allowlist; remove it first to block it")
+            del self._pending[key]
+            restriction = Restriction(
+                tenant_id, system_id, source_ip, "temp_block", p["risk_score"],
+                p["reasons"], now, now + p["block_minutes"] * 60,
+                p["simulated"] or self.adapter.simulated)
+            current = self._restrictions.get(key)
+            if current:
+                self.adapter.revert(current)
+            self._restrictions[key] = restriction
+            self.adapter.enforce(restriction)
+            self._block_times.setdefault(tenant_id, deque()).append(now)
+            self._log(tenant_id, "approval_granted", system_id=system_id,
+                      source_ip=source_ip, simulated=restriction.simulated)
+            return restriction.to_dict()
+
+    def reject(self, tenant_id, system_id, source_ip, now=None):
+        """A human says: do not block. Logged as a false-alarm signal."""
+        now = time.time() if now is None else now
+        key = (tenant_id, system_id, source_ip)
+        with self._lock:
+            self._expire(now)
+            if self._pending.pop(key, None) is None:
+                return False
+            self._dismissed[key] = now + DISMISS_MINUTES * 60
+            self._log(tenant_id, "approval_rejected", system_id=system_id,
+                      source_ip=source_ip)
+            return True
+
+    # ---------- restrictions ----------
+    def active(self, tenant_id, now=None):
+        now = time.time() if now is None else now
+        with self._lock:
+            self._expire(now)
+            items = [r.to_dict() for r in self._restrictions.values()
+                     if r.tenant_id == tenant_id]
+        return sorted(items, key=lambda item: item["expires_at"])
+
+    def unblock(self, tenant_id, system_id, source_ip):
+        with self._lock:
+            r = self._restrictions.pop((tenant_id, system_id, source_ip), None)
+            if r is None:
+                return False
+            self.adapter.revert(r)
+            self._log(tenant_id, "restriction_removed_by_admin", system_id=system_id,
+                      source_ip=source_ip, action=r.action)
+            return True
+
+    def audit_entries(self, tenant_id, limit=100):
+        with self._lock:
+            entries = [e for e in reversed(self._audit) if e["tenant_id"] == tenant_id]
+        return entries[:limit]
+
+    def _expire(self, now):
+        for key, p in list(self._pending.items()):
+            if p["expires_at"] <= now:
+                del self._pending[key]
+                self._log(key[0], "approval_expired", system_id=key[1], source_ip=key[2])
+        for key, until in list(self._dismissed.items()):
+            if until <= now:
+                del self._dismissed[key]
+        for key, r in list(self._restrictions.items()):
+            if r.expires_at <= now:
+                del self._restrictions[key]
+                self.adapter.revert(r)
+                self._log(r.tenant_id, "restriction_expired", system_id=r.system_id,
+                          source_ip=r.source_ip, action=r.action)
+
+    def _log(self, tenant_id, event, **fields):
+        self._audit.append({"time": iso(time.time()), "tenant_id": tenant_id,
+                            "event": event, **fields})
+
+    def _final(self, decision, action, block_minutes):
+        # The simulated flag can only be False if BOTH the policy and the adapter are real.
+        return replace(decision, action=action, block_minutes=block_minutes,
+                       simulated=decision.simulated or self.adapter.simulated)
+
+    @staticmethod
+    def _minutes_left(r, now):
+        if r.action != "temp_block":
+            return 0
+        return max(1, math.ceil((r.expires_at - now) / 60))
+
+    # ---------- the main entry point ----------
+    def apply(self, tenant_id, system_id, source_ip, decision, reasons=None, now=None):
+        """Turn a policy decision into a safe, recorded outcome.
+        Returns (final_decision, info)."""
+        now = time.time() if now is None else now
+        reasons = list(reasons or [])
+        key = (tenant_id, system_id, source_ip)
+
+        with self._lock:
+            self._expire(now)
+            info = {"recommended_action": decision.action, "state": "no_action"}
+
+            # 1. Allowlisted sources are never acted on.
+            if self._is_allowed(tenant_id, source_ip):
+                if RANK[decision.action] > 0:
+                    info["state"] = "skipped_allowlisted"
+                    self._log(tenant_id, "skipped_allowlisted", system_id=system_id,
+                              source_ip=source_ip, recommended_action=decision.action)
+                return self._final(decision, "log", 0), info
+
+            current = self._restrictions.get(key)
+            wanted = decision.action
+
+            # 2. Low risk: nothing new, but report any restriction still in force.
+            if wanted == "log":
+                if current:
+                    info.update(state="restriction_in_force",
+                                expires_at=iso(current.expires_at))
+                    return self._final(decision, current.action,
+                                       self._minutes_left(current, now)), info
+                return self._final(decision, "log", 0), info
+
+            # 3. An equal or stronger restriction is already active: do not extend it.
+            if current and RANK[current.action] >= RANK[wanted]:
+                info.update(state="already_active", expires_at=iso(current.expires_at))
+                return self._final(decision, current.action,
+                                   self._minutes_left(current, now)), info
+
+            # 4. Block cap: too many new blocks this minute, so downgrade to rate limit.
+            capped = False
+            if wanted == "temp_block":
+                times = self._block_times.setdefault(tenant_id, deque())
+                while times and times[0] <= now - 60:
+                    times.popleft()
+                if len(times) >= self.max_blocks_per_minute:
+                    capped, wanted = True, "rate_limit"
+                    self._log(tenant_id, "block_cap_reached", system_id=system_id,
+                              source_ip=source_ip)
+                    if current and RANK[current.action] >= RANK[wanted]:
+                        info.update(state="already_active",
+                                    expires_at=iso(current.expires_at))
+                        return self._final(decision, current.action,
+                                           self._minutes_left(current, now)), info
+
+            # 4b. Blocks may need a human decision first. Meanwhile: rate limit.
+            pending_state = None
+            if wanted == "temp_block" and self.approval_required(tenant_id):
+                if key in self._dismissed:
+                    wanted, pending_state = "rate_limit", "block_dismissed"
+                else:
+                    if key not in self._pending:
+                        self._pending[key] = {
+                            "system_id": system_id, "source_ip": source_ip,
+                            "risk_score": decision.risk_score, "reasons": reasons,
+                            "block_minutes": max(decision.block_minutes, 1),
+                            "simulated": decision.simulated or self.adapter.simulated,
+                            "requested_at": now,
+                            "expires_at": now + APPROVAL_TTL_MINUTES * 60}
+                        self._log(tenant_id, "approval_requested", system_id=system_id,
+                                  source_ip=source_ip, risk_score=decision.risk_score)
+                    wanted, pending_state = "rate_limit", "pending_approval"
+                if current and RANK[current.action] >= RANK[wanted]:
+                    info.update(state=pending_state, expires_at=iso(current.expires_at))
+                    return self._final(decision, current.action,
+                                       self._minutes_left(current, now)), info
+
+            # 5. Create the restriction, always with an expiry.
+            if wanted == "temp_block":
+                minutes = max(decision.block_minutes, 1)
+            else:
+                minutes = RATE_LIMIT_MINUTES
+            restriction = Restriction(
+                tenant_id, system_id, source_ip, wanted, decision.risk_score, reasons,
+                now, now + minutes * 60, decision.simulated or self.adapter.simulated)
+            if current:
+                self.adapter.revert(current)
+            self._restrictions[key] = restriction
+            self.adapter.enforce(restriction)
+            if wanted == "temp_block":
+                self._block_times[tenant_id].append(now)
+
+            if pending_state:
+                state = pending_state
+            elif capped:
+                state = "downgraded_block_cap"
+            elif restriction.simulated:
+                state = "would_apply"
+            else:
+                state = "applied"
+            info.update(state=state, expires_at=iso(restriction.expires_at))
+            self._log(tenant_id, "restriction_created", system_id=system_id,
+                      source_ip=source_ip, action=wanted, risk_score=decision.risk_score,
+                      simulated=restriction.simulated, state=state)
+            return self._final(decision, wanted,
+                               minutes if wanted == "temp_block" else 0), info
+
+
+engine = ResponseEngine()

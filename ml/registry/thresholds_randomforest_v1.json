@@ -1,0 +1,34 @@
+{
+  "model": "randomforest_v1",
+  "rate_limit_from": 0.25,
+  "block_from": 0.95,
+  "block_precision_target_met": false,
+  "calibrated_on": "KDDTest+ stratified half A (random_state=42)",
+  "rules": {
+    "max_false_alarm_rate_for_rate_limit": 0.05,
+    "min_precision_for_block": 0.98
+  },
+  "final_half_report": {
+    "log": {
+      "normal": 4714,
+      "attack": 1627,
+      "share_of_normal": 0.9708,
+      "share_of_attacks": 0.2536,
+      "attack_share_in_tier": 0.2566
+    },
+    "rate_limit": {
+      "normal": 60,
+      "attack": 1556,
+      "share_of_normal": 0.0124,
+      "share_of_attacks": 0.2425,
+      "attack_share_in_tier": 0.9629
+    },
+    "temp_block": {
+      "normal": 82,
+      "attack": 3233,
+      "share_of_normal": 0.0169,
+      "share_of_attacks": 0.5039,
+      "attack_share_in_tier": 0.9753
+    }
+  }
+}

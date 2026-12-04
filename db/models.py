@@ -1,0 +1,158 @@
+"""Database tables. Every tenant-owned table carries tenant_id."""
+from datetime import datetime, timezone
+from typing import Optional
+
+from sqlalchemy import (JSON, Boolean, DateTime, ForeignKey, Index, Integer,
+                        String, Text, UniqueConstraint)
+from sqlalchemy.orm import Mapped, mapped_column
+
+from db.base import Base
+
+TS = DateTime(timezone=True)
+
+
+def utcnow() -> datetime:
+    return datetime.now(timezone.utc)
+
+
+class Tenant(Base):
+    __tablename__ = "tenants"
+    id: Mapped[str] = mapped_column(String(40), primary_key=True)
+    name: Mapped[str] = mapped_column(String(200))
+    plan: Mapped[str] = mapped_column(String(40), default="free")
+    status: Mapped[str] = mapped_column(String(20), default="active")
+    created_at: Mapped[datetime] = mapped_column(TS, default=utcnow)
+
+
+class User(Base):
+    __tablename__ = "users"
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    tenant_id: Mapped[str] = mapped_column(ForeignKey("tenants.id"), index=True)
+    email: Mapped[str] = mapped_column(String(320), unique=True)
+    password_hash: Mapped[str] = mapped_column(String(255))   # never the password
+    role: Mapped[str] = mapped_column(String(20), default="analyst")
+    is_active: Mapped[bool] = mapped_column(Boolean, default=True)
+    created_at: Mapped[datetime] = mapped_column(TS, default=utcnow)
+
+
+class ApiKey(Base):
+    __tablename__ = "api_keys"
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    tenant_id: Mapped[str] = mapped_column(ForeignKey("tenants.id"), index=True)
+    system_id: Mapped[str] = mapped_column(String(100))
+    key_prefix: Mapped[str] = mapped_column(String(12))        # to recognise a key in lists
+    key_hash: Mapped[str] = mapped_column(String(64), unique=True)  # the key itself is never stored
+    created_at: Mapped[datetime] = mapped_column(TS, default=utcnow)
+    revoked_at: Mapped[Optional[datetime]] = mapped_column(TS, nullable=True)
+    last_used_at: Mapped[Optional[datetime]] = mapped_column(TS, nullable=True)
+
+
+class System(Base):
+    __tablename__ = "systems"
+    __table_args__ = (UniqueConstraint("tenant_id", "system_id"),)
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    tenant_id: Mapped[str] = mapped_column(ForeignKey("tenants.id"), index=True)
+    system_id: Mapped[str] = mapped_column(String(100))
+    kind: Mapped[str] = mapped_column(String(20), default="api")
+    status: Mapped[str] = mapped_column(String(20), default="pending")
+    simulation_mode: Mapped[bool] = mapped_column(Boolean, default=True)
+    created_at: Mapped[datetime] = mapped_column(TS, default=utcnow)
+
+
+class Event(Base):
+    __tablename__ = "events"
+    __table_args__ = (Index("ix_events_tenant_time", "tenant_id", "occurred_at"),)
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    event_id: Mapped[str] = mapped_column(String(40), unique=True)
+    tenant_id: Mapped[str] = mapped_column(ForeignKey("tenants.id"))
+    system_id: Mapped[str] = mapped_column(String(100))
+    source: Mapped[str] = mapped_column(String(30))
+    event_type: Mapped[str] = mapped_column(String(30))
+    source_ip: Mapped[str] = mapped_column(String(45))
+    occurred_at: Mapped[datetime] = mapped_column(TS)
+    details: Mapped[dict] = mapped_column(JSON, default=dict)
+    created_at: Mapped[datetime] = mapped_column(TS, default=utcnow)
+
+
+class Alert(Base):
+    __tablename__ = "alerts"
+    __table_args__ = (Index("ix_alerts_tenant_time", "tenant_id", "created_at"),)
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    event_id: Mapped[Optional[str]] = mapped_column(String(40), nullable=True)
+    tenant_id: Mapped[str] = mapped_column(ForeignKey("tenants.id"))
+    system_id: Mapped[str] = mapped_column(String(100))
+    source_ip: Mapped[str] = mapped_column(String(45))
+    detector: Mapped[str] = mapped_column(String(40))
+    risk_score: Mapped[int] = mapped_column(Integer)
+    level: Mapped[str] = mapped_column(String(10))
+    recommended_action: Mapped[str] = mapped_column(String(20))
+    applied_action: Mapped[str] = mapped_column(String(20))
+    state: Mapped[str] = mapped_column(String(30))
+    simulated: Mapped[bool] = mapped_column(Boolean, default=True)
+    reasons: Mapped[list] = mapped_column(JSON, default=list)
+    explanation: Mapped[Optional[str]] = mapped_column(Text, nullable=True)  # filled in Phase 5
+    created_at: Mapped[datetime] = mapped_column(TS, default=utcnow)
+
+
+class Restriction(Base):
+    __tablename__ = "restrictions"
+    __table_args__ = (Index("ix_restrictions_tenant_ip", "tenant_id", "source_ip"),
+                      Index("ix_restrictions_expires", "expires_at"))
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    tenant_id: Mapped[str] = mapped_column(ForeignKey("tenants.id"))
+    system_id: Mapped[str] = mapped_column(String(100))
+    source_ip: Mapped[str] = mapped_column(String(45))
+    action: Mapped[str] = mapped_column(String(20))
+    risk_score: Mapped[int] = mapped_column(Integer)
+    reasons: Mapped[list] = mapped_column(JSON, default=list)
+    simulated: Mapped[bool] = mapped_column(Boolean, default=True)
+    created_at: Mapped[datetime] = mapped_column(TS, default=utcnow)
+    expires_at: Mapped[datetime] = mapped_column(TS)
+    ended_at: Mapped[Optional[datetime]] = mapped_column(TS, nullable=True)
+    ended_reason: Mapped[Optional[str]] = mapped_column(String(40), nullable=True)
+
+
+class Approval(Base):
+    __tablename__ = "approvals"
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    tenant_id: Mapped[str] = mapped_column(ForeignKey("tenants.id"), index=True)
+    system_id: Mapped[str] = mapped_column(String(100))
+    source_ip: Mapped[str] = mapped_column(String(45))
+    risk_score: Mapped[int] = mapped_column(Integer)
+    reasons: Mapped[list] = mapped_column(JSON, default=list)
+    block_minutes: Mapped[int] = mapped_column(Integer)
+    simulated: Mapped[bool] = mapped_column(Boolean, default=True)
+    status: Mapped[str] = mapped_column(String(20), default="pending")
+    requested_at: Mapped[datetime] = mapped_column(TS, default=utcnow)
+    expires_at: Mapped[datetime] = mapped_column(TS)
+    decided_at: Mapped[Optional[datetime]] = mapped_column(TS, nullable=True)
+    decided_by: Mapped[Optional[str]] = mapped_column(String(100), nullable=True)
+
+
+class AllowlistEntry(Base):
+    __tablename__ = "allowlist_entries"
+    __table_args__ = (UniqueConstraint("tenant_id", "cidr"),)
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    tenant_id: Mapped[str] = mapped_column(ForeignKey("tenants.id"), index=True)
+    cidr: Mapped[str] = mapped_column(String(64))
+    added_by: Mapped[Optional[str]] = mapped_column(String(100), nullable=True)
+    created_at: Mapped[datetime] = mapped_column(TS, default=utcnow)
+
+
+class TenantSettings(Base):
+    __tablename__ = "tenant_settings"
+    tenant_id: Mapped[str] = mapped_column(ForeignKey("tenants.id"), primary_key=True)
+    approve_blocks: Mapped[bool] = mapped_column(Boolean, default=False)
+    updated_at: Mapped[datetime] = mapped_column(TS, default=utcnow, onupdate=utcnow)
+
+
+class AuditLog(Base):
+    """Append-only. Application code only ever inserts into this table."""
+    __tablename__ = "audit_log"
+    __table_args__ = (Index("ix_audit_tenant_time", "tenant_id", "time"),)
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    time: Mapped[datetime] = mapped_column(TS, default=utcnow)
+    tenant_id: Mapped[str] = mapped_column(ForeignKey("tenants.id"))
+    actor: Mapped[str] = mapped_column(String(100), default="system")
+    event: Mapped[str] = mapped_column(String(60))
+    details: Mapped[dict] = mapped_column(JSON, default=dict)
