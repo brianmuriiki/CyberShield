@@ -1,5 +1,8 @@
 """Minimal CyberShield client. Standard library only."""
 import json
+import sys
+import time
+import urllib.error
 import urllib.request
 
 
@@ -9,6 +12,14 @@ class CyberShieldClient:
         self.api_key = api_key
         self.system_id = system_id
         self.timeout = timeout
+        self._last_warning = 0.0
+
+    def _warn(self, message: str):
+        """Fail-open must not be silent. Warn on stderr, at most once a minute."""
+        now = time.time()
+        if now - self._last_warning > 60:
+            self._last_warning = now
+            print(f"[cybershield-sdk] WARNING: {message}", file=sys.stderr)
 
     def _post(self, path: str, body: dict):
         request = urllib.request.Request(
@@ -20,8 +31,15 @@ class CyberShieldClient:
         try:
             with urllib.request.urlopen(request, timeout=self.timeout) as response:
                 return json.loads(response.read())
+        except urllib.error.HTTPError as err:
+            if err.code in (401, 403):
+                self._warn(f"CyberShield rejected the API key (HTTP {err.code}); "
+                           "protection is OFF and requests are being allowed")
+            elif err.code == 429:
+                self._warn("CyberShield rate limit reached; requests are being allowed")
+            return None
         except Exception:
-            return None  # unreachable, timeout, bad key, rate limited...
+            return None  # unreachable or timed out
 
     def report_login(self, source_ip: str, username: str, success: bool) -> dict:
         """Report a login attempt. Never send passwords.

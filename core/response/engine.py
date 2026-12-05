@@ -1,6 +1,8 @@
 """Safety layer between a risk decision and its enforcement.
-In-memory for now; Phase 4 moves this state to PostgreSQL and Redis."""
+State lives in memory for speed and is written through to a store (the database)
+so it survives restarts. Single process only."""
 import ipaddress
+import logging
 import math
 import threading
 import time
@@ -9,6 +11,9 @@ from dataclasses import asdict, dataclass, replace
 from datetime import datetime, timezone
 
 from core.response.policy import Decision  # noqa: F401
+from core.response.store import NullStore
+
+log = logging.getLogger("cybershield.engine")
 
 RANK = {"log": 0, "rate_limit": 1, "temp_block": 2}
 RATE_LIMIT_MINUTES = 5
@@ -17,8 +22,8 @@ MAX_ALLOWLIST_ENTRIES = 200
 MIN_PREFIX_V4 = 16              # refuse allowlist ranges wider than a /16
 MIN_PREFIX_V6 = 48
 AUDIT_SIZE = 1000
-APPROVAL_TTL_MINUTES = 30      # a pending approval expires after this
-DISMISS_MINUTES = 60           # after a rejection, do not ask again for this long
+APPROVAL_TTL_MINUTES = 30       # a pending approval expires after this
+DISMISS_MINUTES = 60            # after a rejection, do not ask again for this long
 
 
 def iso(ts: float) -> str:
@@ -70,13 +75,15 @@ class SimulatedAdapter(OutputAdapter):
 
 
 class ResponseEngine:
-    def __init__(self, adapter=None, max_blocks_per_minute=MAX_BLOCKS_PER_MINUTE):
+    def __init__(self, adapter=None, max_blocks_per_minute=MAX_BLOCKS_PER_MINUTE, store=None):
         self.adapter = adapter or SimulatedAdapter()
         self.max_blocks_per_minute = max_blocks_per_minute
+        self.store = store or NullStore()
         self._lock = threading.RLock()
         self.reset()
 
     def reset(self):
+        """Clear in-memory state (used by tests). Never touches the database."""
         with self._lock:
             self._allow = {}          # tenant -> list of networks
             self._restrictions = {}   # (tenant, system, ip) -> Restriction
@@ -85,8 +92,44 @@ class ResponseEngine:
             self._settings = {}       # tenant -> {"approve_blocks": bool}
             self._pending = {}        # (tenant, system, ip) -> pending approval
             self._dismissed = {}      # (tenant, system, ip) -> do not ask until
+            self.persist_errors = 0
+            self._log_seen = {}
             if hasattr(self.adapter, "history"):
                 self.adapter.history.clear()
+
+    # ---------- persistence ----------
+    def _persist(self, method, *args):
+        """Write through to the store. A database failure must never stop protection."""
+        try:
+            getattr(self.store, method)(*args)
+        except Exception:
+            self.persist_errors += 1
+            log.exception("could not persist (%s)", method)
+
+    def load(self, now=None):
+        """Restore state from the store at startup."""
+        now = time.time() if now is None else now
+        data = self.store.load(now, DISMISS_MINUTES * 60)
+        with self._lock:
+            for tenant, cidrs in data.get("allow", {}).items():
+                self._allow[tenant] = [ipaddress.ip_network(c) for c in cidrs]
+            for tenant, flag in data.get("settings", {}).items():
+                self._settings.setdefault(tenant, {})["approve_blocks"] = bool(flag)
+            for d in data.get("restrictions", []):
+                r = Restriction(**d)
+                self._restrictions[(r.tenant_id, r.system_id, r.source_ip)] = r
+            for d in data.get("pending", []):
+                key = (d["tenant_id"], d["system_id"], d["source_ip"])
+                self._pending[key] = {k: d[k] for k in (
+                    "system_id", "source_ip", "risk_score", "reasons", "block_minutes",
+                    "simulated", "requested_at", "expires_at")}
+            self._dismissed.update(data.get("dismissed", {}))
+            for tenant, times in data.get("recent_blocks", {}).items():
+                self._block_times[tenant] = deque(sorted(times))
+            self._expire(now)   # close anything that ended while we were down
+            return {"allowlist_entries": sum(len(v) for v in self._allow.values()),
+                    "restrictions": len(self._restrictions),
+                    "pending_approvals": len(self._pending)}
 
     # ---------- allowlist ----------
     def allow_add(self, tenant_id, cidr):
@@ -100,6 +143,7 @@ class ResponseEngine:
                 if len(entries) >= MAX_ALLOWLIST_ENTRIES:
                     raise ValueError("allowlist is full")
                 entries.append(network)
+                self._persist("allow_added", tenant_id, str(network))
                 self._log(tenant_id, "allowlist_added", detail=str(network))
         return str(network)
 
@@ -109,6 +153,7 @@ class ResponseEngine:
             entries = self._allow.get(tenant_id, [])
             if network in entries:
                 entries.remove(network)
+                self._persist("allow_removed", tenant_id, str(network))
                 self._log(tenant_id, "allowlist_removed", detail=str(network))
                 return True
         return False
@@ -128,6 +173,7 @@ class ResponseEngine:
     def set_approval_required(self, tenant_id, required):
         with self._lock:
             self._settings.setdefault(tenant_id, {})["approve_blocks"] = bool(required)
+            self._persist("settings_changed", tenant_id, bool(required))
             self._log(tenant_id, "approval_setting_changed", required=bool(required))
 
     def approval_required(self, tenant_id):
@@ -154,6 +200,7 @@ class ResponseEngine:
             if self._is_allowed(tenant_id, source_ip):
                 raise ValueError("source is on the allowlist; remove it first to block it")
             del self._pending[key]
+            self._persist("approval_resolved", tenant_id, system_id, source_ip, "approved", now)
             restriction = Restriction(
                 tenant_id, system_id, source_ip, "temp_block", p["risk_score"],
                 p["reasons"], now, now + p["block_minutes"] * 60,
@@ -161,8 +208,10 @@ class ResponseEngine:
             current = self._restrictions.get(key)
             if current:
                 self.adapter.revert(current)
+                self._persist("restriction_ended", current, "replaced", now)
             self._restrictions[key] = restriction
             self.adapter.enforce(restriction)
+            self._persist("restriction_created", restriction)
             self._block_times.setdefault(tenant_id, deque()).append(now)
             self._log(tenant_id, "approval_granted", system_id=system_id,
                       source_ip=source_ip, simulated=restriction.simulated)
@@ -177,6 +226,7 @@ class ResponseEngine:
             if self._pending.pop(key, None) is None:
                 return False
             self._dismissed[key] = now + DISMISS_MINUTES * 60
+            self._persist("approval_resolved", tenant_id, system_id, source_ip, "rejected", now)
             self._log(tenant_id, "approval_rejected", system_id=system_id,
                       source_ip=source_ip)
             return True
@@ -196,11 +246,18 @@ class ResponseEngine:
             if r is None:
                 return False
             self.adapter.revert(r)
+            self._persist("restriction_ended", r, "admin_unblocked", time.time())
             self._log(tenant_id, "restriction_removed_by_admin", system_id=system_id,
                       source_ip=source_ip, action=r.action)
             return True
 
     def audit_entries(self, tenant_id, limit=100):
+        if self.store.persistent:
+            try:
+                return self.store.audit_entries(tenant_id, limit)
+            except Exception:
+                self.persist_errors += 1
+                log.exception("could not read the audit log from the database")
         with self._lock:
             entries = [e for e in reversed(self._audit) if e["tenant_id"] == tenant_id]
         return entries[:limit]
@@ -209,6 +266,7 @@ class ResponseEngine:
         for key, p in list(self._pending.items()):
             if p["expires_at"] <= now:
                 del self._pending[key]
+                self._persist("approval_resolved", key[0], key[1], key[2], "expired", now)
                 self._log(key[0], "approval_expired", system_id=key[1], source_ip=key[2])
         for key, until in list(self._dismissed.items()):
             if until <= now:
@@ -217,12 +275,24 @@ class ResponseEngine:
             if r.expires_at <= now:
                 del self._restrictions[key]
                 self.adapter.revert(r)
+                self._persist("restriction_ended", r, "expired", now)
                 self._log(r.tenant_id, "restriction_expired", system_id=r.system_id,
                           source_ip=r.source_ip, action=r.action)
 
     def _log(self, tenant_id, event, **fields):
-        self._audit.append({"time": iso(time.time()), "tenant_id": tenant_id,
-                            "event": event, **fields})
+        entry = {"time": iso(time.time()), "tenant_id": tenant_id, "event": event, **fields}
+        self._audit.append(entry)
+        self._persist("audit", entry)
+
+    def _log_throttled(self, key, seconds, now, tenant_id, event, **fields):
+        """Audit entries that could repeat on every request are written once per window."""
+        last = self._log_seen.get(key)
+        if last is not None and now - last < seconds:
+            return
+        if len(self._log_seen) > 5000:
+            self._log_seen = {k: t for k, t in self._log_seen.items() if now - t < 3600}
+        self._log_seen[key] = now
+        self._log(tenant_id, event, **fields)
 
     def _final(self, decision, action, block_minutes):
         # The simulated flag can only be False if BOTH the policy and the adapter are real.
@@ -251,8 +321,10 @@ class ResponseEngine:
             if self._is_allowed(tenant_id, source_ip):
                 if RANK[decision.action] > 0:
                     info["state"] = "skipped_allowlisted"
-                    self._log(tenant_id, "skipped_allowlisted", system_id=system_id,
-                              source_ip=source_ip, recommended_action=decision.action)
+                    self._log_throttled(
+                        (tenant_id, "skipped_allowlisted", system_id, source_ip), 3600, now,
+                        tenant_id, "skipped_allowlisted", system_id=system_id,
+                        source_ip=source_ip, recommended_action=decision.action)
                 return self._final(decision, "log", 0), info
 
             current = self._restrictions.get(key)
@@ -281,8 +353,9 @@ class ResponseEngine:
                     times.popleft()
                 if len(times) >= self.max_blocks_per_minute:
                     capped, wanted = True, "rate_limit"
-                    self._log(tenant_id, "block_cap_reached", system_id=system_id,
-                              source_ip=source_ip)
+                    self._log_throttled(
+                        (tenant_id, "block_cap_reached"), 60, now, tenant_id,
+                        "block_cap_reached", system_id=system_id, source_ip=source_ip)
                     if current and RANK[current.action] >= RANK[wanted]:
                         info.update(state="already_active",
                                     expires_at=iso(current.expires_at))
@@ -296,13 +369,16 @@ class ResponseEngine:
                     wanted, pending_state = "rate_limit", "block_dismissed"
                 else:
                     if key not in self._pending:
-                        self._pending[key] = {
+                        pending = {
                             "system_id": system_id, "source_ip": source_ip,
                             "risk_score": decision.risk_score, "reasons": reasons,
                             "block_minutes": max(decision.block_minutes, 1),
                             "simulated": decision.simulated or self.adapter.simulated,
                             "requested_at": now,
                             "expires_at": now + APPROVAL_TTL_MINUTES * 60}
+                        self._pending[key] = pending
+                        self._persist("approval_created", tenant_id, system_id,
+                                      source_ip, pending)
                         self._log(tenant_id, "approval_requested", system_id=system_id,
                                   source_ip=source_ip, risk_score=decision.risk_score)
                     wanted, pending_state = "rate_limit", "pending_approval"
@@ -321,8 +397,10 @@ class ResponseEngine:
                 now, now + minutes * 60, decision.simulated or self.adapter.simulated)
             if current:
                 self.adapter.revert(current)
+                self._persist("restriction_ended", current, "replaced", now)
             self._restrictions[key] = restriction
             self.adapter.enforce(restriction)
+            self._persist("restriction_created", restriction)
             if wanted == "temp_block":
                 self._block_times[tenant_id].append(now)
 

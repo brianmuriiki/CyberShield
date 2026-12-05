@@ -1,16 +1,22 @@
-import secrets
 from typing import Optional
 
-from fastapi import Header, HTTPException
+from fastapi import Depends, Header, HTTPException
+from sqlalchemy.exc import SQLAlchemyError
+from sqlalchemy.orm import Session
 
-# DEVELOPMENT ONLY. Never use this key in a real deployment.
-DEV_KEYS = {"dev-key-123": "demo_tenant"}
+from api.deps import get_db
+from db.keys import verify_key
 
 
-def get_tenant(x_api_key: Optional[str] = Header(default=None)) -> str:
+def get_tenant(x_api_key: Optional[str] = Header(default=None),
+               db: Session = Depends(get_db)) -> str:
     """Return the tenant that owns this API key, or reject the request."""
-    if x_api_key:
-        for key, tenant in DEV_KEYS.items():
-            if secrets.compare_digest(key.encode(), x_api_key.encode()):
-                return tenant
-    raise HTTPException(status_code=401, detail="Invalid or missing API key")
+    if not x_api_key:
+        raise HTTPException(status_code=401, detail="Invalid or missing API key")
+    try:
+        tenant_id = verify_key(db, x_api_key)
+    except SQLAlchemyError:
+        raise HTTPException(status_code=503, detail="Authentication service unavailable")
+    if tenant_id is None:
+        raise HTTPException(status_code=401, detail="Invalid or missing API key")
+    return tenant_id

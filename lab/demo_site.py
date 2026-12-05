@@ -1,5 +1,6 @@
 """A fake shop used to demo CyberShield. DEMO ONLY: never hard-code passwords."""
 import hmac
+import os
 
 from fastapi import FastAPI, Request
 from fastapi.responses import JSONResponse
@@ -8,7 +9,8 @@ from pydantic import BaseModel
 from sdk.cybershield_sdk import CyberShieldClient
 
 app = FastAPI(title="Demo Shop")
-shield = CyberShieldClient("http://127.0.0.1:8000", "dev-key-123", "demo_shop")
+shield = CyberShieldClient("http://127.0.0.1:8000",
+                           os.environ.get("CYBERSHIELD_API_KEY", ""), "demo_shop")
 USERS = {"alice": "correct-horse-battery"}
 
 
