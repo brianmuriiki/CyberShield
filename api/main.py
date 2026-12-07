@@ -8,6 +8,7 @@ from fastapi import Depends, FastAPI, HTTPException
 from pydantic import BaseModel, Field
 
 from api.ratelimit import limiter, rate_limited_tenant
+from api.dashboard_routes import router as dashboard_router
 from api.safety_routes import router as safety_router
 from core.detection.detector import Detector
 from core.detection.login_rules import score_login
@@ -61,6 +62,7 @@ async def lifespan(_app):
 
 app = FastAPI(title="CyberShield", version="0.4.0", lifespan=lifespan)
 app.include_router(safety_router)
+app.include_router(dashboard_router)
 detector = Detector()
 login_window = RedisLoginWindow(LoginWindow())
 
