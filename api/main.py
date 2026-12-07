@@ -7,12 +7,14 @@ from datetime import datetime, timezone
 from fastapi import Depends, FastAPI, HTTPException
 from pydantic import BaseModel, Field
 
-from api.ratelimit import rate_limited_tenant
+from api.ratelimit import limiter, rate_limited_tenant
 from api.safety_routes import router as safety_router
 from core.detection.detector import Detector
 from core.detection.login_rules import score_login
 from core.features.nslkdd import validate_features
+from core.features.redis_window import RedisLoginWindow
 from core.features.windows import LoginWindow, hash_username
+from core.redis_client import RedisHandle
 from core.response.engine import engine
 from core.response.policy import decide, decide_network
 from core.schema.events import AnalyzeRequest, LoginRequest, UnifiedEvent
@@ -41,6 +43,12 @@ async def lifespan(_app):
     """At startup, attach the database, restore state and start the retention job."""
     engine.store = SqlStore(SessionLocal)
     recorder.configure(SessionLocal)
+    redis_handle = RedisHandle.from_env()
+    login_window.attach(redis_handle)
+    limiter.attach(redis_handle)
+    app.state.redis = redis_handle
+    log.info("Redis: %s", "up" if redis_handle.check()
+             else "unavailable, using in-memory fallback")
     try:
         log.info("CyberShield state restored: %s", engine.load())
     except Exception:
@@ -54,16 +62,21 @@ async def lifespan(_app):
 app = FastAPI(title="CyberShield", version="0.4.0", lifespan=lifespan)
 app.include_router(safety_router)
 detector = Detector()
-login_window = LoginWindow()
+login_window = RedisLoginWindow(LoginWindow())
 
 
 @app.get("/health")
 def health():
     errors = engine.persist_errors + recorder.errors
-    return {"status": "ok" if errors == 0 else "degraded",
+    redis = getattr(app.state, "redis", None)
+    redis_state = "not_configured" if redis is None else ("up" if redis.check() else "down")
+    degraded = errors > 0 or redis_state == "down"
+    return {"status": "degraded" if degraded else "ok",
             "model_version": detector.version,
             "persistence_errors": engine.persist_errors,
-            "recording_errors": recorder.errors}
+            "recording_errors": recorder.errors,
+            "redis": redis_state,
+            "redis_errors": 0 if redis is None else redis.errors}
 
 
 @app.post("/analyze")

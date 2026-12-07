@@ -1,10 +1,12 @@
-"""Per-tenant rate limiting (in memory; Phase 4 moves counters to Redis)."""
+"""Per-tenant rate limiting. Uses Redis when available, memory otherwise."""
+import math
 import threading
 import time
 
 from fastapi import Depends, HTTPException
 
 from api.auth import get_tenant
+from core.redis_client import RedisUnavailable
 
 
 class RateLimiter:
@@ -31,7 +33,40 @@ class RateLimiter:
             return True, 0
 
 
-limiter = RateLimiter()
+class RedisBackedLimiter(RateLimiter):
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self.handle = None
+
+    def attach(self, handle):
+        self.handle = handle
+
+    def check(self, key, now: float = None):
+        if self.handle is not None:
+            now = time.time() if now is None else now
+            try:
+                return self._check_redis(key, now)
+            except RedisUnavailable:
+                pass
+        return super().check(key, now)
+
+    def _check_redis(self, key, now):
+        bucket = int(now // self.window)
+        rkey = f"cs:rl:{key}:{bucket}"
+
+        def op(client):
+            pipe = client.pipeline(transaction=True)
+            pipe.incr(rkey)
+            pipe.expire(rkey, self.window + 5)
+            return pipe.execute()[0]
+
+        count = self.handle.call(op)
+        if count > self.limit:
+            return False, max(1, math.ceil((bucket + 1) * self.window - now))
+        return True, 0
+
+
+limiter = RedisBackedLimiter()
 
 
 def rate_limited_tenant(tenant_id: str = Depends(get_tenant)) -> str:

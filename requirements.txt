@@ -11,3 +11,5 @@ pytest
 sqlalchemy
 alembic
 httpx
+
+redis
