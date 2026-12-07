@@ -14,7 +14,7 @@ from db.models import AllowlistEntry, ApiKey, Restriction, Tenant, User
 ROOT = Path(__file__).resolve().parents[1]
 EXPECTED = {"tenants", "users", "api_keys", "systems", "events", "alerts",
             "restrictions", "approvals", "allowlist_entries", "tenant_settings",
-            "audit_log"}
+            "audit_log", "user_sessions"}
 
 
 @pytest.fixture

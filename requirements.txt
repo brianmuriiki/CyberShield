@@ -13,3 +13,5 @@ alembic
 httpx
 
 redis
+
+argon2-cffi
