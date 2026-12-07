@@ -9,7 +9,7 @@ from pydantic import BaseModel
 from sdk.cybershield_sdk import CyberShieldClient
 
 app = FastAPI(title="Demo Shop")
-shield = CyberShieldClient("http://127.0.0.1:8000",
+shield = CyberShieldClient(os.environ.get("CYBERSHIELD_URL", "http://127.0.0.1:8000"),
                            os.environ.get("CYBERSHIELD_API_KEY", ""), "demo_shop")
 USERS = {"alice": "correct-horse-battery"}
 
