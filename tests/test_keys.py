@@ -100,7 +100,8 @@ def test_creation_and_revocation_are_audited_without_the_key(s):
 
 
 def test_cli_creates_tenant_and_key(factory, capsys):
-    cli_main(["create-tenant", "corp", "Corp Inc"], factory=factory)
+    with factory() as session:
+        create_tenant(session, "corp", "Corp Inc")
     cli_main(["create-key", "corp", "website"], factory=factory)
     out = capsys.readouterr().out
     assert "KEY: cs_" in out

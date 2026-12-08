@@ -12,7 +12,7 @@ from api.ratelimit import rate_limited_tenant
 from core.response.engine import engine
 from db.models import Alert, Event
 
-router = APIRouter(prefix="/dashboard")
+router = APIRouter(prefix="/projects/{project_id}")
 TIMELINE_ROW_CAP = 50000
 
 

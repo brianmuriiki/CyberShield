@@ -8,7 +8,7 @@ from typing import Optional
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
-from db.models import ApiKey, AuditLog, System, Tenant, utcnow
+from db.models import ApiKey, AuditLog, Organisation, System, Tenant, utcnow
 
 KEY_PREFIX = "cs_"
 PREFIX_LENGTH = 8                 # shown in lists so a key can be recognised
@@ -83,8 +83,12 @@ def verify_key(session: Session, key: Optional[str]) -> Optional[str]:
     if row is None or row.revoked_at is not None:
         return None
     tenant = session.get(Tenant, row.tenant_id)
-    if tenant is None or tenant.status != "active":
+    if tenant is None or tenant.status != "active" or tenant.archived_at is not None:
         return None
+    if tenant.org_id is not None:
+        org = session.get(Organisation, tenant.org_id)
+        if org is None or org.status != "active":
+            return None
     now = utcnow()
     last = _aware(row.last_used_at)
     if last is None or (now - last).total_seconds() > LAST_USED_REFRESH_SECONDS:

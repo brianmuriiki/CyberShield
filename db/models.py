@@ -1,9 +1,14 @@
-"""Database tables. Every tenant-owned table carries tenant_id."""
+"""Database tables.
+
+Vocabulary: an organisation groups people and projects. A project is the data-isolation
+boundary. In the database a project is a row of `tenants`, and every `tenant_id` column
+holds a project id. (Renaming tenant to project everywhere is a mechanical change that
+is planned before launch.)"""
 from datetime import datetime, timezone
 from typing import Optional
 
-from sqlalchemy import (JSON, Boolean, DateTime, ForeignKey, Index, Integer,
-                        String, Text, UniqueConstraint)
+from sqlalchemy import (JSON, Boolean, DateTime, ForeignKey, Index, Integer, String, Text,
+                        UniqueConstraint)
 from sqlalchemy.orm import Mapped, mapped_column
 
 from db.base import Base
@@ -15,23 +20,51 @@ def utcnow() -> datetime:
     return datetime.now(timezone.utc)
 
 
-class Tenant(Base):
-    __tablename__ = "tenants"
+class User(Base):
+    """A person. What they may do comes from their memberships, not from this table."""
+    __tablename__ = "users"
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    email: Mapped[str] = mapped_column(String(320), unique=True)
+    name: Mapped[str] = mapped_column(String(100), default="")
+    password_hash: Mapped[str] = mapped_column(String(255))   # never the password
+    is_active: Mapped[bool] = mapped_column(Boolean, default=True)
+    email_verified_at: Mapped[Optional[datetime]] = mapped_column(TS, nullable=True)
+    last_login_at: Mapped[Optional[datetime]] = mapped_column(TS, nullable=True)
+    created_at: Mapped[datetime] = mapped_column(TS, default=utcnow)
+
+
+class Organisation(Base):
+    __tablename__ = "organisations"
     id: Mapped[str] = mapped_column(String(40), primary_key=True)
     name: Mapped[str] = mapped_column(String(200))
     plan: Mapped[str] = mapped_column(String(40), default="free")
     status: Mapped[str] = mapped_column(String(20), default="active")
+    created_by: Mapped[Optional[int]] = mapped_column(ForeignKey("users.id"), nullable=True)
     created_at: Mapped[datetime] = mapped_column(TS, default=utcnow)
 
 
-class User(Base):
-    __tablename__ = "users"
+class Membership(Base):
+    """A user's role in an organisation. The role applies to all its projects."""
+    __tablename__ = "memberships"
+    __table_args__ = (UniqueConstraint("user_id", "org_id"),)
     id: Mapped[int] = mapped_column(Integer, primary_key=True)
-    tenant_id: Mapped[str] = mapped_column(ForeignKey("tenants.id"), index=True)
-    email: Mapped[str] = mapped_column(String(320), unique=True)
-    password_hash: Mapped[str] = mapped_column(String(255))   # never the password
+    user_id: Mapped[int] = mapped_column(ForeignKey("users.id"), index=True)
+    org_id: Mapped[str] = mapped_column(ForeignKey("organisations.id"), index=True)
     role: Mapped[str] = mapped_column(String(20), default="analyst")
-    is_active: Mapped[bool] = mapped_column(Boolean, default=True)
+    created_at: Mapped[datetime] = mapped_column(TS, default=utcnow)
+
+
+class Tenant(Base):
+    """A project: one protected product. Also the data-isolation boundary."""
+    __tablename__ = "tenants"
+    id: Mapped[str] = mapped_column(String(40), primary_key=True)
+    org_id: Mapped[Optional[str]] = mapped_column(
+        ForeignKey("organisations.id"), index=True, nullable=True)
+    name: Mapped[str] = mapped_column(String(200))
+    environment: Mapped[str] = mapped_column(String(20), default="production")
+    description: Mapped[str] = mapped_column(String(500), default="")
+    status: Mapped[str] = mapped_column(String(20), default="active")
+    archived_at: Mapped[Optional[datetime]] = mapped_column(TS, nullable=True)
     created_at: Mapped[datetime] = mapped_column(TS, default=utcnow)
 
 
@@ -147,12 +180,15 @@ class TenantSettings(Base):
 
 
 class AuditLog(Base):
-    """Append-only. Application code only ever inserts into this table."""
+    """Append-only. Application code only ever inserts into this table.
+    Organisation-level events have no tenant_id; account events have neither."""
     __tablename__ = "audit_log"
-    __table_args__ = (Index("ix_audit_tenant_time", "tenant_id", "time"),)
+    __table_args__ = (Index("ix_audit_tenant_time", "tenant_id", "time"),
+                      Index("ix_audit_org_time", "org_id", "time"))
     id: Mapped[int] = mapped_column(Integer, primary_key=True)
     time: Mapped[datetime] = mapped_column(TS, default=utcnow)
-    tenant_id: Mapped[str] = mapped_column(ForeignKey("tenants.id"))
+    org_id: Mapped[Optional[str]] = mapped_column(ForeignKey("organisations.id"), nullable=True)
+    tenant_id: Mapped[Optional[str]] = mapped_column(ForeignKey("tenants.id"), nullable=True)
     actor: Mapped[str] = mapped_column(String(100), default="system")
     event: Mapped[str] = mapped_column(String(60))
     details: Mapped[dict] = mapped_column(JSON, default=dict)

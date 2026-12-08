@@ -6,11 +6,10 @@ from sqlalchemy.orm import sessionmaker
 from api.throttle import LoginThrottle
 from db.base import Base, make_engine
 from db.cli import main as cli_main
-from db.keys import create_tenant
-from db.models import AuditLog, Tenant, UserSession
-from db.users import (WrongPassword, authenticate, change_own_password, create_session,
-                      create_user, normalise_email, password_problems, resolve_session,
-                      revoke_session, set_active, set_password)
+from db.models import AuditLog, UserSession
+from db.users import (EmailTaken, WrongPassword, authenticate, change_own_password,
+                      create_session, create_user, normalise_email, password_problems,
+                      resolve_session, revoke_session, set_active, set_password)
 
 GOOD = "correct horse battery staple 42"
 NEW = "another long passphrase 77"
@@ -21,10 +20,7 @@ NOW = datetime(2026, 12, 7, 12, 0, tzinfo=timezone.utc)
 def factory(tmp_path):
     eng = make_engine(f"sqlite:///{tmp_path}/users.db")
     Base.metadata.create_all(eng)
-    f = sessionmaker(eng, expire_on_commit=False)
-    with f() as s:
-        create_tenant(s, "acme", "Acme Ltd")
-    yield f
+    yield sessionmaker(eng, expire_on_commit=False)
     eng.dispose()
 
 
@@ -35,8 +31,8 @@ def s(factory):
     session.close()
 
 
-def make_user(s, email="ann@acme.example", role="admin"):
-    return create_user(s, "acme", email, GOOD, role, actor="test")
+def make_user(s, email="ann@acme.example", name="Ann"):
+    return create_user(s, email, GOOD, name, actor="test")
 
 
 def test_password_policy_rejects_weak_passwords():
@@ -55,26 +51,31 @@ def test_create_user_stores_an_argon2_hash_only(s):
     user = make_user(s)
     assert user.password_hash.startswith("$argon2id$")
     assert GOOD not in user.password_hash
-    assert user.role == "admin" and user.is_active is True
-    events = [a.event for a in s.query(AuditLog).filter_by(tenant_id="acme")]
+    assert user.is_active is True and user.email_verified_at is None
+    events = [a.event for a in s.query(AuditLog)]
     assert "user_created" in events
     for entry in s.query(AuditLog).all():
         assert GOOD not in str(entry.details)
 
 
 def test_create_user_validates_everything(s):
-    make_user(s)
-    cases = [
-        ("not-an-email", "admin", "acme", GOOD),
-        ("bob@acme.example", "superuser", "acme", GOOD),
-        ("bob@acme.example", "admin", "ghost", GOOD),
-        ("bob@acme.example", "admin", "acme", "short"),
-        ("ann@acme.example", "admin", "acme", GOOD),       # duplicate
-        ("ANN@acme.example", "admin", "acme", GOOD),       # duplicate, other case
-    ]
-    for email, role, tenant, password in cases:
+    for email, password in [("not-an-email", GOOD), ("bob@acme.example", "short"),
+                            ("bob@acme.example", "a" * 30)]:
         with pytest.raises(ValueError):
-            create_user(s, tenant, email, password, role)
+            create_user(s, email, password)
+    make_user(s)
+    for email in ("ann@acme.example", "ANN@acme.example"):
+        with pytest.raises(EmailTaken):
+            create_user(s, email, GOOD)
+    with pytest.raises(ValueError):
+        create_user(s, "bob@acme.example", GOOD, name="<b>x</b>")
+    with pytest.raises(ValueError):
+        create_user(s, "bob@acme.example", GOOD, name="n" * 101)
+
+
+def test_display_names_are_cleaned(s):
+    assert make_user(s, name="  Ann   Smith ").name == "Ann Smith"
+    assert make_user(s, "bob@acme.example", name=None).name == ""
 
 
 def test_emails_are_case_insensitive_and_trimmed(s):
@@ -93,15 +94,12 @@ def test_authenticate_accepts_only_the_right_password(s):
     assert authenticate(s, "ann@acme.example", "") is None
 
 
-def test_inactive_user_and_suspended_tenant_cannot_authenticate(s):
+def test_inactive_user_cannot_authenticate(s):
     make_user(s)
     set_active(s, "ann@acme.example", False, actor="test")
     assert authenticate(s, "ann@acme.example", GOOD) is None
     set_active(s, "ann@acme.example", True, actor="test")
     assert authenticate(s, "ann@acme.example", GOOD) is not None
-    s.get(Tenant, "acme").status = "suspended"
-    s.commit()
-    assert authenticate(s, "ann@acme.example", GOOD) is None
 
 
 def test_session_token_is_stored_only_as_a_hash(s):
@@ -212,10 +210,9 @@ def test_login_throttle_memory_is_bounded():
 
 def test_cli_user_commands(factory, capsys, monkeypatch):
     monkeypatch.setattr("db.cli.read_password", lambda: GOOD)
-    cli_main(["create-user", "acme", "Ann@Acme.Example", "owner"], factory=factory)
-    cli_main(["list-users", "acme"], factory=factory)
+    cli_main(["create-user", "Ann@Acme.Example", "--name", "Ann Smith"], factory=factory)
     out = capsys.readouterr().out
-    assert "ann@acme.example" in out and "owner" in out and GOOD not in out
+    assert "ann@acme.example" in out and GOOD not in out
     monkeypatch.setattr("db.cli.read_password", lambda: NEW)
     cli_main(["set-password", "ann@acme.example"], factory=factory)
     cli_main(["disable-user", "ann@acme.example"], factory=factory)
@@ -229,4 +226,4 @@ def test_cli_user_commands(factory, capsys, monkeypatch):
 def test_cli_rejects_a_weak_password(factory, monkeypatch):
     monkeypatch.setattr("db.cli.read_password", lambda: "short")
     with pytest.raises(SystemExit):
-        cli_main(["create-user", "acme", "bob@acme.example", "admin"], factory=factory)
+        cli_main(["create-user", "bob@acme.example"], factory=factory)

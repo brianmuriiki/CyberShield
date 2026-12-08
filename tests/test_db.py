@@ -1,4 +1,3 @@
-from datetime import datetime, timezone
 from pathlib import Path
 
 import pytest
@@ -9,12 +8,14 @@ from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import sessionmaker
 
 from db.base import Base, make_engine
-from db.models import AllowlistEntry, ApiKey, Restriction, Tenant, User
+from db.models import (AllowlistEntry, ApiKey, Membership, Organisation, Restriction,
+                       Tenant, User)
+from datetime import datetime, timezone
 
 ROOT = Path(__file__).resolve().parents[1]
-EXPECTED = {"tenants", "users", "api_keys", "systems", "events", "alerts",
-            "restrictions", "approvals", "allowlist_entries", "tenant_settings",
-            "audit_log", "user_sessions"}
+EXPECTED = {"users", "organisations", "memberships", "tenants", "api_keys", "systems",
+            "events", "alerts", "restrictions", "approvals", "allowlist_entries",
+            "tenant_settings", "audit_log", "user_sessions"}
 
 
 @pytest.fixture
@@ -37,7 +38,19 @@ def test_all_expected_tables_exist():
 
 
 def test_foreign_keys_are_enforced(session):
-    session.add(User(tenant_id="ghost", email="a@example.com", password_hash="h", role="admin"))
+    session.add(Membership(user_id=999, org_id="ghost", role="owner"))
+    with pytest.raises(IntegrityError):
+        session.commit()
+
+
+def test_a_user_has_one_membership_per_organisation(session):
+    session.add_all([User(email="a@example.com", password_hash="h"),
+                     Organisation(id="org_1", name="One")])
+    session.commit()
+    user_id = session.query(User).one().id
+    session.add(Membership(user_id=user_id, org_id="org_1", role="owner"))
+    session.commit()
+    session.add(Membership(user_id=user_id, org_id="org_1", role="admin"))
     with pytest.raises(IntegrityError):
         session.commit()
 
@@ -70,7 +83,9 @@ def test_json_and_defaults_roundtrip(session):
     r = session.query(Restriction).one()
     assert r.reasons == ["13 failed logins"]
     assert r.created_at is not None and r.ended_at is None
-    assert session.get(Tenant, "t1").plan == "free"
+    project = session.get(Tenant, "t1")
+    assert (project.environment, project.status, project.archived_at) == (
+        "production", "active", None)
 
 
 def test_migrations_produce_the_same_tables_as_the_models(tmp_path, monkeypatch):

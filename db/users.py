@@ -1,5 +1,6 @@
-"""Dashboard users: argon2 password hashes, roles and server-side sessions.
-Only a hash of each session token is ever stored."""
+"""Accounts: argon2 password hashes and server-side login sessions.
+A user is a person. What they may do comes from their organisation memberships
+(db/accounts.py). Only a hash of each session token is ever stored."""
 import hashlib
 import re
 import secrets
@@ -8,17 +9,19 @@ from typing import Optional
 
 from argon2 import PasswordHasher
 from sqlalchemy import select, update
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
-from db.models import AuditLog, Tenant, User, UserSession, utcnow
+from db.models import AuditLog, User, UserSession, utcnow
 
-ROLES = ("owner", "admin", "analyst", "auditor")
 MIN_PASSWORD = 12
 MAX_PASSWORD = 128
 SESSION_HOURS = 12            # absolute lifetime of a session
 IDLE_MINUTES = 60             # a session ends after this long without activity
 TOUCH_SECONDS = 60            # refresh "last seen" at most this often
+NAME_MAX = 100
 EMAIL_RE = re.compile(r"^[^@\s]{1,64}@[^@\s]+\.[^@\s]+$")
+BAD_NAME_CHARS = re.compile(r"[<>\x00-\x1f\x7f]")
 COMMON_PASSWORDS = {"password1234", "123456789012", "qwertyuiop12", "letmein12345",
                     "administrator", "welcome12345", "iloveyou1234", "changeme1234"}
 
@@ -29,6 +32,10 @@ _DUMMY_HASH = _hasher.hash("dummy password used only to equalise timing")
 
 
 class WrongPassword(ValueError):
+    pass
+
+
+class EmailTaken(ValueError):
     pass
 
 
@@ -45,6 +52,19 @@ def normalise_email(email) -> Optional[str]:
     clean = email.strip().lower()
     if len(clean) > 320 or not EMAIL_RE.match(clean):
         return None
+    return clean
+
+
+def clean_display_name(name) -> str:
+    if name is None:
+        return ""
+    if not isinstance(name, str):
+        raise ValueError("name must be text")
+    clean = " ".join(name.split())
+    if len(clean) > NAME_MAX:
+        raise ValueError(f"name must be at most {NAME_MAX} characters")
+    if BAD_NAME_CHARS.search(clean):
+        raise ValueError("name contains characters that are not allowed")
     return clean
 
 
@@ -86,35 +106,27 @@ def find_user(session: Session, email) -> Optional[User]:
     return session.scalar(select(User).where(User.email == clean))
 
 
-def create_user(session: Session, tenant_id: str, email: str, password: str,
-                role: str, actor: str = "cli") -> User:
+def create_user(session: Session, email: str, password: str, name: str = "",
+                actor: str = "cli") -> User:
     clean = normalise_email(email)
     if clean is None:
         raise ValueError("invalid email address")
-    if role not in ROLES:
-        raise ValueError(f"role must be one of: {', '.join(ROLES)}")
+    display = clean_display_name(name)
     problems = password_problems(password, clean)
     if problems:
         raise ValueError("; ".join(problems))
-    if session.get(Tenant, tenant_id) is None:
-        raise ValueError(f"unknown tenant '{tenant_id}'")
     if find_user(session, clean) is not None:
-        raise ValueError("a user with that email already exists")
-    user = User(tenant_id=tenant_id, email=clean,
-                password_hash=hash_password(password), role=role)
+        raise EmailTaken("a user with that email already exists")
+    user = User(email=clean, name=display, password_hash=hash_password(password))
     session.add(user)
     session.flush()
-    session.add(AuditLog(tenant_id=tenant_id, actor=actor, event="user_created",
-                         details={"user_id": user.id, "role": role}))
-    session.commit()
+    session.add(AuditLog(actor=actor, event="user_created", details={"user_id": user.id}))
+    try:
+        session.commit()
+    except IntegrityError:      # two registrations for the same email at once
+        session.rollback()
+        raise EmailTaken("a user with that email already exists")
     return user
-
-
-def list_users(session: Session, tenant_id: str) -> list:
-    rows = session.scalars(select(User).where(User.tenant_id == tenant_id)
-                           .order_by(User.id)).all()
-    return [{"id": u.id, "email": u.email, "role": u.role,
-             "is_active": u.is_active, "created_at": u.created_at} for u in rows]
 
 
 def authenticate(session: Session, email, password) -> Optional[User]:
@@ -123,9 +135,6 @@ def authenticate(session: Session, email, password) -> Optional[User]:
     stored = user.password_hash if user else _DUMMY_HASH
     ok = verify_password(stored, password if isinstance(password, str) else "")
     if user is None or not ok or not user.is_active:
-        return None
-    tenant = session.get(Tenant, user.tenant_id)
-    if tenant is None or tenant.status != "active":
         return None
     if _hasher.check_needs_rehash(user.password_hash):
         user.password_hash = hash_password(password)
@@ -141,8 +150,7 @@ def set_password(session: Session, email: str, password: str, actor: str = "cli"
     if problems:
         raise ValueError("; ".join(problems))
     user.password_hash = hash_password(password)
-    session.add(AuditLog(tenant_id=user.tenant_id, actor=actor, event="password_changed",
-                         details={"user_id": user.id}))
+    session.add(AuditLog(actor=actor, event="password_changed", details={"user_id": user.id}))
     session.commit()
     revoke_user_sessions(session, user.id)
 
@@ -152,8 +160,7 @@ def set_active(session: Session, email: str, active: bool, actor: str = "cli"):
     if user is None:
         raise ValueError("no such user")
     user.is_active = bool(active)
-    session.add(AuditLog(tenant_id=user.tenant_id, actor=actor,
-                         event="user_enabled" if active else "user_disabled",
+    session.add(AuditLog(actor=actor, event="user_enabled" if active else "user_disabled",
                          details={"user_id": user.id}))
     session.commit()
     if not active:
@@ -173,8 +180,8 @@ def change_own_password(session: Session, user_id: int, current_password: str,
     if problems:
         raise ValueError("; ".join(problems))
     user.password_hash = hash_password(new_password)
-    session.add(AuditLog(tenant_id=user.tenant_id, actor=f"user:{user.id}",
-                         event="password_changed", details={"user_id": user.id}))
+    session.add(AuditLog(actor=f"user:{user.id}", event="password_changed",
+                         details={"user_id": user.id}))
     session.commit()
     revoke_user_sessions(session, user.id, except_session_id=keep_session_id)
 
@@ -212,9 +219,6 @@ def resolve_session(session: Session, token, now: Optional[datetime] = None):
         return None
     user = session.get(User, row.user_id)
     if user is None or not user.is_active:
-        return None
-    tenant = session.get(Tenant, user.tenant_id)
-    if tenant is None or tenant.status != "active":
         return None
     if idle.total_seconds() > TOUCH_SECONDS:
         row.last_seen_at = now
