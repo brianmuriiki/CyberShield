@@ -206,3 +206,20 @@ class UserSession(Base):
     revoked_at: Mapped[Optional[datetime]] = mapped_column(TS, nullable=True)
     ip: Mapped[Optional[str]] = mapped_column(String(45), nullable=True)
     user_agent: Mapped[Optional[str]] = mapped_column(String(200), nullable=True)
+
+
+class Invitation(Base):
+    """An invitation to join an organisation. Only a hash of the token is stored."""
+    __tablename__ = "invitations"
+    __table_args__ = (Index("ix_invitations_org_email", "org_id", "email"),)
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    org_id: Mapped[str] = mapped_column(ForeignKey("organisations.id"))
+    email: Mapped[str] = mapped_column(String(320))
+    role: Mapped[str] = mapped_column(String(20))
+    token_hash: Mapped[str] = mapped_column(String(64), unique=True)
+    invited_by: Mapped[Optional[int]] = mapped_column(ForeignKey("users.id"), nullable=True)
+    created_at: Mapped[datetime] = mapped_column(TS, default=utcnow)
+    expires_at: Mapped[datetime] = mapped_column(TS)
+    accepted_at: Mapped[Optional[datetime]] = mapped_column(TS, nullable=True)
+    accepted_by: Mapped[Optional[int]] = mapped_column(ForeignKey("users.id"), nullable=True)
+    revoked_at: Mapped[Optional[datetime]] = mapped_column(TS, nullable=True)

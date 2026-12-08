@@ -10,6 +10,7 @@ from pydantic import BaseModel, Field
 from api.ratelimit import limiter, rate_limited_tenant
 from api.auth_routes import router as auth_router
 from api.orgs_routes import router as orgs_router
+from api.members_routes import router as members_router
 from api.dashboard_routes import router as dashboard_router
 from api.safety_routes import router as safety_router
 from core.detection.detector import Detector
@@ -67,6 +68,7 @@ app.include_router(safety_router)
 app.include_router(dashboard_router)
 app.include_router(auth_router)
 app.include_router(orgs_router)
+app.include_router(members_router)
 detector = Detector()
 login_window = RedisLoginWindow(LoginWindow())
 
