@@ -8,7 +8,7 @@ from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
 from api.deps import get_db
-from api.ratelimit import rate_limited_tenant
+from api.session_auth import read_tenant
 from core.response.engine import engine
 from db.models import Alert, Event
 
@@ -38,7 +38,7 @@ def alert_dict(a: Alert) -> dict:
 
 @router.get("/summary")
 def summary(hours: int = Query(24, ge=1, le=720),
-            tenant_id: str = Depends(rate_limited_tenant),
+            tenant_id: str = Depends(read_tenant),
             db: Session = Depends(get_db)):
     since = datetime.now(timezone.utc) - timedelta(hours=hours)
     events_total = db.scalar(select(func.count()).select_from(Event).where(
@@ -74,7 +74,7 @@ def list_alerts(limit: int = Query(50, ge=1, le=200),
                 level: Optional[str] = Query(None, pattern="^(low|medium|high)$"),
                 state: Optional[str] = Query(None, max_length=40),
                 source_ip: Optional[str] = Query(None, max_length=45),
-                tenant_id: str = Depends(rate_limited_tenant),
+                tenant_id: str = Depends(read_tenant),
                 db: Session = Depends(get_db)):
     conditions = [Alert.tenant_id == tenant_id]
     if level:
@@ -92,7 +92,7 @@ def list_alerts(limit: int = Query(50, ge=1, le=200),
 
 @router.get("/alerts/{alert_id}")
 def get_alert(alert_id: int,
-              tenant_id: str = Depends(rate_limited_tenant),
+              tenant_id: str = Depends(read_tenant),
               db: Session = Depends(get_db)):
     alert = db.get(Alert, alert_id)
     if alert is None or alert.tenant_id != tenant_id:

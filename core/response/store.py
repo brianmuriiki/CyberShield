@@ -26,7 +26,7 @@ class NullStore:
     def approval_created(self, tenant_id, system_id, source_ip, pending):
         pass
 
-    def approval_resolved(self, tenant_id, system_id, source_ip, status, now):
+    def approval_resolved(self, tenant_id, system_id, source_ip, status, now, actor=None):
         pass
 
     def audit(self, entry):

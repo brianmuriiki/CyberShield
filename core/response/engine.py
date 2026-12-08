@@ -132,7 +132,7 @@ class ResponseEngine:
                     "pending_approvals": len(self._pending)}
 
     # ---------- allowlist ----------
-    def allow_add(self, tenant_id, cidr):
+    def allow_add(self, tenant_id, cidr, actor=None):
         network = ipaddress.ip_network(cidr.strip(), strict=False)
         minimum = MIN_PREFIX_V4 if network.version == 4 else MIN_PREFIX_V6
         if network.prefixlen < minimum:
@@ -144,17 +144,17 @@ class ResponseEngine:
                     raise ValueError("allowlist is full")
                 entries.append(network)
                 self._persist("allow_added", tenant_id, str(network))
-                self._log(tenant_id, "allowlist_added", detail=str(network))
+                self._log(tenant_id, "allowlist_added", actor=actor, detail=str(network))
         return str(network)
 
-    def allow_remove(self, tenant_id, cidr):
+    def allow_remove(self, tenant_id, cidr, actor=None):
         network = ipaddress.ip_network(cidr.strip(), strict=False)
         with self._lock:
             entries = self._allow.get(tenant_id, [])
             if network in entries:
                 entries.remove(network)
                 self._persist("allow_removed", tenant_id, str(network))
-                self._log(tenant_id, "allowlist_removed", detail=str(network))
+                self._log(tenant_id, "allowlist_removed", actor=actor, detail=str(network))
                 return True
         return False
 
@@ -170,11 +170,12 @@ class ResponseEngine:
         return any(ip in net for net in self._allow.get(tenant_id, []))
 
     # ---------- approvals ----------
-    def set_approval_required(self, tenant_id, required):
+    def set_approval_required(self, tenant_id, required, actor=None):
         with self._lock:
             self._settings.setdefault(tenant_id, {})["approve_blocks"] = bool(required)
             self._persist("settings_changed", tenant_id, bool(required))
-            self._log(tenant_id, "approval_setting_changed", required=bool(required))
+            self._log(tenant_id, "approval_setting_changed", actor=actor,
+                      required=bool(required))
 
     def approval_required(self, tenant_id):
         return self._settings.get(tenant_id, {}).get("approve_blocks", False)
@@ -188,7 +189,7 @@ class ResponseEngine:
                      for key, p in self._pending.items() if key[0] == tenant_id]
         return sorted(items, key=lambda item: item["expires_at"])
 
-    def approve(self, tenant_id, system_id, source_ip, now=None):
+    def approve(self, tenant_id, system_id, source_ip, now=None, actor=None):
         """A human approves a pending block. Returns the new restriction or None."""
         now = time.time() if now is None else now
         key = (tenant_id, system_id, source_ip)
@@ -200,7 +201,8 @@ class ResponseEngine:
             if self._is_allowed(tenant_id, source_ip):
                 raise ValueError("source is on the allowlist; remove it first to block it")
             del self._pending[key]
-            self._persist("approval_resolved", tenant_id, system_id, source_ip, "approved", now)
+            self._persist("approval_resolved", tenant_id, system_id, source_ip, "approved", now,
+                          actor)
             restriction = Restriction(
                 tenant_id, system_id, source_ip, "temp_block", p["risk_score"],
                 p["reasons"], now, now + p["block_minutes"] * 60,
@@ -213,11 +215,11 @@ class ResponseEngine:
             self.adapter.enforce(restriction)
             self._persist("restriction_created", restriction)
             self._block_times.setdefault(tenant_id, deque()).append(now)
-            self._log(tenant_id, "approval_granted", system_id=system_id,
+            self._log(tenant_id, "approval_granted", actor=actor, system_id=system_id,
                       source_ip=source_ip, simulated=restriction.simulated)
             return restriction.to_dict()
 
-    def reject(self, tenant_id, system_id, source_ip, now=None):
+    def reject(self, tenant_id, system_id, source_ip, now=None, actor=None):
         """A human says: do not block. Logged as a false-alarm signal."""
         now = time.time() if now is None else now
         key = (tenant_id, system_id, source_ip)
@@ -226,8 +228,9 @@ class ResponseEngine:
             if self._pending.pop(key, None) is None:
                 return False
             self._dismissed[key] = now + DISMISS_MINUTES * 60
-            self._persist("approval_resolved", tenant_id, system_id, source_ip, "rejected", now)
-            self._log(tenant_id, "approval_rejected", system_id=system_id,
+            self._persist("approval_resolved", tenant_id, system_id, source_ip, "rejected", now,
+                          actor)
+            self._log(tenant_id, "approval_rejected", actor=actor, system_id=system_id,
                       source_ip=source_ip)
             return True
 
@@ -240,14 +243,14 @@ class ResponseEngine:
                      if r.tenant_id == tenant_id]
         return sorted(items, key=lambda item: item["expires_at"])
 
-    def unblock(self, tenant_id, system_id, source_ip):
+    def unblock(self, tenant_id, system_id, source_ip, actor=None):
         with self._lock:
             r = self._restrictions.pop((tenant_id, system_id, source_ip), None)
             if r is None:
                 return False
             self.adapter.revert(r)
             self._persist("restriction_ended", r, "admin_unblocked", time.time())
-            self._log(tenant_id, "restriction_removed_by_admin", system_id=system_id,
+            self._log(tenant_id, "restriction_removed_by_admin", actor=actor, system_id=system_id,
                       source_ip=source_ip, action=r.action)
             return True
 

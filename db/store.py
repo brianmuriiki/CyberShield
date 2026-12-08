@@ -104,8 +104,8 @@ class SqlStore:
                 status="pending", requested_at=to_dt(p["requested_at"]),
                 expires_at=to_dt(p["expires_at"])))
 
-    def approval_resolved(self, tenant_id, system_id, source_ip, status, now):
-        decided_by = "tenant_admin" if status in ("approved", "rejected") else None
+    def approval_resolved(self, tenant_id, system_id, source_ip, status, now, actor=None):
+        decided_by = (actor or "tenant_admin") if status in ("approved", "rejected") else None
         with session_scope(self.factory) as s:
             s.execute(update(m.Approval).where(
                 m.Approval.tenant_id == tenant_id, m.Approval.system_id == system_id,
@@ -113,11 +113,12 @@ class SqlStore:
                     status=status, decided_at=to_dt(now), decided_by=decided_by))
 
     def audit(self, entry):
-        skip = {"time", "tenant_id", "event"}
+        skip = {"time", "tenant_id", "event", "actor"}
         with session_scope(self.factory) as s:
             s.add(m.AuditLog(
                 time=datetime.fromisoformat(entry["time"]), tenant_id=entry["tenant_id"],
-                actor="tenant_admin" if entry["event"] in ADMIN_EVENTS else "system",
+                actor=entry.get("actor") or (
+                    "tenant_admin" if entry["event"] in ADMIN_EVENTS else "system"),
                 event=entry["event"],
                 details={k: v for k, v in entry.items() if k not in skip}))
 

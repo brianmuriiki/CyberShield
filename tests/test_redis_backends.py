@@ -74,10 +74,13 @@ class FakePipeline:
                 z = c.zsets.get(key, {})
                 ordered = sorted(z, key=lambda m: z[m])
                 n, start, stop = len(ordered), op[2], op[3]
-                start = n + start if start < 0 else start
-                stop = n + stop if stop < 0 else stop
-                for m in ordered[start:stop + 1]:
-                    del z[m]
+                if start < 0:
+                    start = max(n + start, 0)
+                if stop < 0:
+                    stop = n + stop
+                if start <= stop and start < n:
+                    for m in ordered[start:min(stop, n - 1) + 1]:
+                        del z[m]
                 results.append(0)
             elif name == "expire":
                 c.expiries[key] = op[2]
