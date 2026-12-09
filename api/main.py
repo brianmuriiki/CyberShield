@@ -11,6 +11,8 @@ from api.ratelimit import limiter, rate_limited_tenant
 from api.auth_routes import router as auth_router
 from api.orgs_routes import router as orgs_router
 from api.members_routes import router as members_router
+from api.project_routes import router as project_router
+from api.session_routes import router as session_router
 from api.dashboard_routes import router as dashboard_router
 from api.safety_routes import router as safety_router
 from core.detection.detector import Detector
@@ -69,6 +71,8 @@ app.include_router(dashboard_router)
 app.include_router(auth_router)
 app.include_router(orgs_router)
 app.include_router(members_router)
+app.include_router(project_router)
+app.include_router(session_router)
 detector = Detector()
 login_window = RedisLoginWindow(LoginWindow())
 
@@ -111,6 +115,7 @@ def analyze(req: AnalyzeRequest, tenant_id: str = Depends(rate_limited_tenant)):
     return {
         "event_id": event.event_id,
         "tenant_id": event.tenant_id,
+        "project_id": event.tenant_id,
         "system_id": event.system_id,
         "source_ip": event.source_ip,
         "model_version": detector.version,
@@ -144,6 +149,7 @@ def analyze_login(req: LoginRequest, tenant_id: str = Depends(rate_limited_tenan
     return {
         "event_id": event.event_id,
         "tenant_id": event.tenant_id,
+        "project_id": event.tenant_id,
         "system_id": event.system_id,
         "source_ip": event.source_ip,
         "detector": "login_rules_v1",
@@ -192,6 +198,7 @@ def analyze_batch(batch: BatchRequest, tenant_id: str = Depends(rate_limited_ten
         })
     return {
         "tenant_id": tenant_id,
+        "project_id": tenant_id,
         "model_version": detector.version,
         "count": len(results),
         "results": results,

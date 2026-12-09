@@ -243,3 +243,42 @@ def revoke_user_sessions(session: Session, user_id: int,
     result = session.execute(update(UserSession).where(*conditions).values(revoked_at=utcnow()))
     session.commit()
     return result.rowcount
+
+
+# ---------- your own sessions ----------
+def list_active_sessions(session: Session, user_id: int, now: Optional[datetime] = None) -> list:
+    """Sessions that could still be used: not revoked, not past their lifetime, not idle."""
+    now = now or utcnow()
+    rows = session.scalars(select(UserSession).where(
+        UserSession.user_id == user_id, UserSession.revoked_at.is_(None))
+        .order_by(UserSession.last_seen_at.desc(), UserSession.id.desc()).limit(100)).all()
+    live = []
+    for row in rows:
+        if aware(row.expires_at) <= now:
+            continue
+        if now - aware(row.last_seen_at) > timedelta(minutes=IDLE_MINUTES):
+            continue
+        live.append(row)
+    return live
+
+
+def revoke_own_session(session: Session, user_id: int, session_id: int) -> bool:
+    row = session.scalar(select(UserSession).where(
+        UserSession.id == session_id, UserSession.user_id == user_id,
+        UserSession.revoked_at.is_(None)))
+    if row is None:
+        return False
+    row.revoked_at = utcnow()
+    session.add(AuditLog(actor=f"user:{user_id}", event="session_revoked",
+                         details={"session_id": session_id}))
+    session.commit()
+    return True
+
+
+def revoke_other_sessions(session: Session, user_id: int, keep_session_id: int) -> int:
+    count = revoke_user_sessions(session, user_id, except_session_id=keep_session_id)
+    if count:
+        session.add(AuditLog(actor=f"user:{user_id}", event="other_sessions_revoked",
+                             details={"count": count}))
+        session.commit()
+    return count
