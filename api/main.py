@@ -13,6 +13,7 @@ from api.orgs_routes import router as orgs_router
 from api.members_routes import router as members_router
 from api.project_routes import router as project_router
 from api.session_routes import router as session_router
+from api.analysis_routes import router as analysis_router
 from api.dashboard_routes import router as dashboard_router
 from api.safety_routes import router as safety_router
 from core.detection.detector import Detector
@@ -73,6 +74,7 @@ app.include_router(orgs_router)
 app.include_router(members_router)
 app.include_router(project_router)
 app.include_router(session_router)
+app.include_router(analysis_router)
 detector = Detector()
 login_window = RedisLoginWindow(LoginWindow())
 
