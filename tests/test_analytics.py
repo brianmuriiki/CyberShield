@@ -148,7 +148,7 @@ def test_organisation_overview_cards_and_attention(s, world):
     org, shop, api = world
     for _ in range(12):
         alert(s, shop.id, "198.51.100.1", hours_ago=1)
-    event(s, shop.id, 1)
+    event(s, shop.id, 0.1)
     result = organisation_overview(
         s, org, list_projects(s, org.id), keys_by_project={shop.id: 1},
         approval_state={shop.id: (2, 1)}, now=NOW)

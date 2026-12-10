@@ -161,7 +161,7 @@ def shared_attackers(session: Session, projects: list, days: int = 7, now=None) 
             .group_by(Alert.source_ip, Alert.tenant_id)):
         seen[ip][pid] = n
     result = [{"source_ip": ip, "projects": [{"project_id": pid, "name": names[pid], "alerts": n}
-                                             for pid, n in sorted(hit.items())],
+                                             for pid, n in sorted(hit.items(), key=lambda kv: (-kv[1], names[kv[0]].lower()))],
                "total_alerts": sum(hit.values())}
               for ip, hit in seen.items() if len(hit) >= 2]
     result.sort(key=lambda r: (-len(r["projects"]), -r["total_alerts"], r["source_ip"]))
