@@ -4,18 +4,21 @@ import pytest
 from fastapi.testclient import TestClient
 from sqlalchemy.orm import sessionmaker
 
-from api import auth_routes, ratelimit
+from api import auth_routes, email_routes, ratelimit
 from api.deps import get_db
 from api.main import app
+from core.mailer import MemoryMailer, set_mailer
 from core.response.engine import engine
 from db.base import Base, make_engine
 from db.keys import store_key
 from db.models import Membership, Organisation, Tenant, utcnow
+from db.notifier import notifier
 from db.recorder import recorder
-from db.users import create_user
+from db.users import create_user, find_user
 
 PASSWORD = "correct horse battery staple 42"
 CSRF = {"X-Requested-With": "cybershield-dashboard"}
+FACTORY = {}
 DEMO_ORG, OTHER_ORG = "org_demo", "org_other"
 DEMO, STAGING, OTHER = "demo_tenant", "demo_staging", "other_tenant"   # project ids
 
@@ -34,6 +37,7 @@ def seeded_database(tmp_path_factory):
     db_engine = make_engine(f"sqlite:///{path}")
     Base.metadata.create_all(db_engine)
     factory = sessionmaker(db_engine, expire_on_commit=False)
+    FACTORY["make"] = factory
 
     with factory() as s:
         s.add_all([Organisation(id=DEMO_ORG, name="Demo Org"),
@@ -65,9 +69,11 @@ def seeded_database(tmp_path_factory):
             session.close()
 
     app.dependency_overrides[get_db] = override_get_db
-    recorder.configure(factory)
+    notifier.configure(factory, inline=True)
+    recorder.configure(factory, on_alert=notifier.alert_created)
     yield factory
     recorder.configure(None)
+    notifier.configure(None)
     app.dependency_overrides.clear()
     db_engine.dispose()
 
@@ -76,9 +82,14 @@ def seeded_database(tmp_path_factory):
 def clean_state():
     engine.reset()
     ratelimit.limiter.reset()
+    set_mailer(MemoryMailer())
+    notifier.reset()
     auth_routes.login_throttle.reset()
     auth_routes.ip_limiter.reset()
     auth_routes.register_limiter.reset()
+    email_routes.forgot_limiter.reset()
+    email_routes.token_limiter.reset()
+    email_routes.verify_request_limiter.reset()
     yield
 
 
@@ -97,7 +108,13 @@ def login_client(email, password=PASSWORD):
     return client
 
 
-def register_client(email=None, password=PASSWORD, name="Test Person"):
+def mark_verified(email):
+    with FACTORY["make"]() as s:
+        find_user(s, email).email_verified_at = utcnow()
+        s.commit()
+
+
+def register_client(email=None, password=PASSWORD, name="Test Person", verified=True):
     """Registers a brand-new account through the API. Returns (client, email)."""
     email = email or unique_email()
     client = TestClient(app)
@@ -106,6 +123,8 @@ def register_client(email=None, password=PASSWORD, name="Test Person"):
                            headers=CSRF)
     assert response.status_code == 201, response.text
     client.headers.update(CSRF)
+    if verified:
+        mark_verified(email)
     return client, email
 
 

@@ -10,6 +10,7 @@ from typing import Optional
 from sqlalchemy import (JSON, Boolean, DateTime, ForeignKey, Index, Integer, String, Text,
                         UniqueConstraint)
 from sqlalchemy.orm import Mapped, mapped_column
+from sqlalchemy.sql import expression
 
 from db.base import Base
 
@@ -176,6 +177,12 @@ class TenantSettings(Base):
     __tablename__ = "tenant_settings"
     tenant_id: Mapped[str] = mapped_column(ForeignKey("tenants.id"), primary_key=True)
     approve_blocks: Mapped[bool] = mapped_column(Boolean, default=False)
+    observe_only: Mapped[bool] = mapped_column(
+        Boolean, default=False, server_default=expression.false())
+    notify_approvals: Mapped[bool] = mapped_column(
+        Boolean, default=True, server_default=expression.true())
+    notify_blocks: Mapped[bool] = mapped_column(
+        Boolean, default=True, server_default=expression.true())
     updated_at: Mapped[datetime] = mapped_column(TS, default=utcnow, onupdate=utcnow)
 
 
@@ -223,3 +230,18 @@ class Invitation(Base):
     accepted_at: Mapped[Optional[datetime]] = mapped_column(TS, nullable=True)
     accepted_by: Mapped[Optional[int]] = mapped_column(ForeignKey("users.id"), nullable=True)
     revoked_at: Mapped[Optional[datetime]] = mapped_column(TS, nullable=True)
+
+
+class EmailToken(Base):
+    """A single-use link sent by email (verify address, reset password).
+    Only a hash of the token is stored."""
+    __tablename__ = "email_tokens"
+    __table_args__ = (Index("ix_email_tokens_user_purpose", "user_id", "purpose"),)
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    user_id: Mapped[int] = mapped_column(ForeignKey("users.id"))
+    purpose: Mapped[str] = mapped_column(String(20))
+    email: Mapped[str] = mapped_column(String(320))      # the address the link was sent to
+    token_hash: Mapped[str] = mapped_column(String(64), unique=True)
+    created_at: Mapped[datetime] = mapped_column(TS, default=utcnow)
+    expires_at: Mapped[datetime] = mapped_column(TS)
+    used_at: Mapped[Optional[datetime]] = mapped_column(TS, nullable=True)

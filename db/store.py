@@ -34,7 +34,8 @@ class SqlStore:
             for row in s.scalars(select(m.AllowlistEntry)):
                 data["allow"].setdefault(row.tenant_id, []).append(row.cidr)
             for row in s.scalars(select(m.TenantSettings)):
-                data["settings"][row.tenant_id] = row.approve_blocks
+                data["settings"][row.tenant_id] = {
+                    "approve_blocks": row.approve_blocks, "observe_only": row.observe_only}
             for row in s.scalars(select(m.Restriction).where(m.Restriction.ended_at.is_(None))):
                 data["restrictions"].append({
                     "tenant_id": row.tenant_id, "system_id": row.system_id,
@@ -74,9 +75,10 @@ class SqlStore:
             s.execute(delete(m.AllowlistEntry).where(
                 m.AllowlistEntry.tenant_id == tenant_id, m.AllowlistEntry.cidr == cidr))
 
-    def settings_changed(self, tenant_id, approve_blocks):
+    def settings_changed(self, tenant_id, approve_blocks, observe_only=False):
         with session_scope(self.factory) as s:
-            s.merge(m.TenantSettings(tenant_id=tenant_id, approve_blocks=bool(approve_blocks)))
+            s.merge(m.TenantSettings(tenant_id=tenant_id, approve_blocks=bool(approve_blocks),
+                                     observe_only=bool(observe_only)))
 
     def restriction_created(self, r):
         with session_scope(self.factory) as s:

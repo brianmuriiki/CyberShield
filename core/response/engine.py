@@ -114,7 +114,10 @@ class ResponseEngine:
             for tenant, cidrs in data.get("allow", {}).items():
                 self._allow[tenant] = [ipaddress.ip_network(c) for c in cidrs]
             for tenant, flag in data.get("settings", {}).items():
-                self._settings.setdefault(tenant, {})["approve_blocks"] = bool(flag)
+                values = flag if isinstance(flag, dict) else {"approve_blocks": bool(flag)}
+                entry = self._settings.setdefault(tenant, {})
+                entry["approve_blocks"] = bool(values.get("approve_blocks", False))
+                entry["observe_only"] = bool(values.get("observe_only", False))
             for d in data.get("restrictions", []):
                 r = Restriction(**d)
                 self._restrictions[(r.tenant_id, r.system_id, r.source_ip)] = r
@@ -169,11 +172,60 @@ class ResponseEngine:
             return False
         return any(ip in net for net in self._allow.get(tenant_id, []))
 
+    # ---------- protection mode ----------
+    MODES = ("observe", "simulate", "approve")
+
+    def observe(self, tenant_id):
+        return bool(self._settings.get(tenant_id, {}).get("observe_only", False))
+
+    def mode(self, tenant_id):
+        """observe: report only. simulate: record what would be done. approve: like
+        simulate, but blocks wait for a person."""
+        if self.observe(tenant_id):
+            return "observe"
+        return "approve" if self.approval_required(tenant_id) else "simulate"
+
+    def set_mode(self, tenant_id, mode, now=None):
+        """Returns (previous mode, restrictions ended). Moving to observe ends every
+        restriction of the project. Leaving approve cancels its pending approvals."""
+        if mode not in self.MODES:
+            raise ValueError(f"mode must be one of: {', '.join(self.MODES)}")
+        now = time.time() if now is None else now
+        with self._lock:
+            previous = self.mode(tenant_id)
+            if mode == previous:
+                return previous, 0
+            settings = self._settings.setdefault(tenant_id, {})
+            settings["observe_only"] = mode == "observe"
+            settings["approve_blocks"] = mode == "approve"
+            self._persist("settings_changed", tenant_id, settings["approve_blocks"],
+                          settings["observe_only"])
+            ended = self._end_restrictions(tenant_id, now) if mode == "observe" else 0
+            if previous == "approve" or mode == "observe":
+                self._cancel_pending(tenant_id, now)
+            return previous, ended
+
+    def _end_restrictions(self, tenant_id, now):
+        ended = 0
+        for key, r in list(self._restrictions.items()):
+            if key[0] == tenant_id:
+                del self._restrictions[key]
+                self.adapter.revert(r)
+                self._persist("restriction_ended", r, "observe_mode", now)
+                ended += 1
+        return ended
+
+    def _cancel_pending(self, tenant_id, now):
+        for key in [k for k in self._pending if k[0] == tenant_id]:
+            del self._pending[key]
+            self._persist("approval_resolved", key[0], key[1], key[2], "cancelled", now)
+
     # ---------- approvals ----------
     def set_approval_required(self, tenant_id, required, actor=None):
         with self._lock:
             self._settings.setdefault(tenant_id, {})["approve_blocks"] = bool(required)
-            self._persist("settings_changed", tenant_id, bool(required))
+            self._persist("settings_changed", tenant_id, bool(required),
+                          self.observe(tenant_id))
             self._log(tenant_id, "approval_setting_changed", actor=actor,
                       required=bool(required))
 
@@ -328,6 +380,12 @@ class ResponseEngine:
                         (tenant_id, "skipped_allowlisted", system_id, source_ip), 3600, now,
                         tenant_id, "skipped_allowlisted", system_id=system_id,
                         source_ip=source_ip, recommended_action=decision.action)
+                return self._final(decision, "log", 0), info
+
+            # 1b. Observe mode: report what would have happened, restrict nothing.
+            if self.observe(tenant_id):
+                if RANK[decision.action] > 0:
+                    info["state"] = "observed"
                 return self._final(decision, "log", 0), info
 
             current = self._restrictions.get(key)

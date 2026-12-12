@@ -7,12 +7,13 @@ from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import Session
 
 from api.deps import get_db
+from api.mail_helpers import send_verification_email
 from api.ratelimit import RateLimiter
 from api.session_auth import (COOKIE_NAME, CSRF_HEADER, CSRF_VALUE, CurrentUser,
                               current_user)
 from api.throttle import LoginThrottle
 from db.accounts import list_user_orgs
-from db.models import AuditLog, utcnow
+from db.models import AuditLog, User, utcnow
 from db.users import (SESSION_HOURS, EmailTaken, WrongPassword, authenticate,
                       change_own_password, create_session, create_user, find_user,
                       normalise_email, revoke_session)
@@ -55,7 +56,8 @@ def too_many(seconds: int) -> HTTPException:
 
 
 def user_info(user) -> dict:
-    return {"id": user.id, "email": user.email, "name": user.name}
+    return {"id": user.id, "email": user.email, "name": user.name,
+            "email_verified": user.email_verified_at is not None}
 
 
 def memberships_for(db: Session, user_id: int) -> list:
@@ -88,6 +90,7 @@ def register(body: RegisterBody, request: Request, response: Response,
         user.last_login_at = utcnow()
         db.commit()
         start_session(db, request, response, user)
+        send_verification_email(db, user)
     except EmailTaken as err:
         raise HTTPException(status_code=409, detail=str(err))
     except ValueError as err:
@@ -147,7 +150,7 @@ def logout(request: Request, response: Response, db: Session = Depends(get_db)):
 def me(response: Response, user: CurrentUser = Depends(current_user),
        db: Session = Depends(get_db)):
     response.headers["Cache-Control"] = "no-store"
-    return {"user": {"id": user.id, "email": user.email, "name": user.name},
+    return {"user": user_info(db.get(User, user.id)),
             "memberships": memberships_for(db, user.id)}
 
 

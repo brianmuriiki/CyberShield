@@ -14,7 +14,7 @@ class NullStore:
     def allow_removed(self, tenant_id, cidr):
         pass
 
-    def settings_changed(self, tenant_id, approve_blocks):
+    def settings_changed(self, tenant_id, approve_blocks, observe_only=False):
         pass
 
     def restriction_created(self, restriction):

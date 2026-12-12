@@ -14,6 +14,8 @@ from api.members_routes import router as members_router
 from api.project_routes import router as project_router
 from api.session_routes import router as session_router
 from api.analysis_routes import router as analysis_router
+from api.email_routes import router as email_router
+from api.protection_routes import router as protection_router
 from api.dashboard_routes import router as dashboard_router
 from api.safety_routes import router as safety_router
 from core.detection.detector import Detector
@@ -26,6 +28,7 @@ from core.response.engine import engine
 from core.response.policy import decide, decide_network
 from core.schema.events import AnalyzeRequest, LoginRequest, UnifiedEvent
 from db.base import SessionLocal
+from db.notifier import notifier
 from db.recorder import recorder
 from db.retention import purge
 from db.store import SqlStore
@@ -49,7 +52,8 @@ async def retention_loop():
 async def lifespan(_app):
     """At startup, attach the database, restore state and start the retention job."""
     engine.store = SqlStore(SessionLocal)
-    recorder.configure(SessionLocal)
+    notifier.configure(SessionLocal)
+    recorder.configure(SessionLocal, on_alert=notifier.alert_created)
     redis_handle = RedisHandle.from_env()
     login_window.attach(redis_handle)
     limiter.attach(redis_handle)
@@ -75,13 +79,15 @@ app.include_router(members_router)
 app.include_router(project_router)
 app.include_router(session_router)
 app.include_router(analysis_router)
+app.include_router(email_router)
+app.include_router(protection_router)
 detector = Detector()
 login_window = RedisLoginWindow(LoginWindow())
 
 
 @app.get("/health")
 def health():
-    errors = engine.persist_errors + recorder.errors
+    errors = engine.persist_errors + recorder.errors + notifier.errors
     redis = getattr(app.state, "redis", None)
     redis_state = "not_configured" if redis is None else ("up" if redis.check() else "down")
     degraded = errors > 0 or redis_state == "down"
@@ -89,6 +95,7 @@ def health():
             "model_version": detector.version,
             "persistence_errors": engine.persist_errors,
             "recording_errors": recorder.errors,
+            "notification_errors": notifier.errors,
             "redis": redis_state,
             "redis_errors": 0 if redis is None else redis.errors}
 

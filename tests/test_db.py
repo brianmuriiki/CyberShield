@@ -15,7 +15,7 @@ from datetime import datetime, timezone
 ROOT = Path(__file__).resolve().parents[1]
 EXPECTED = {"users", "organisations", "memberships", "tenants", "api_keys", "systems",
             "events", "alerts", "restrictions", "approvals", "allowlist_entries",
-            "tenant_settings", "audit_log", "user_sessions", "invitations"}
+            "tenant_settings", "audit_log", "user_sessions", "invitations", "email_tokens"}
 
 
 @pytest.fixture

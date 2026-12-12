@@ -55,6 +55,7 @@ def project_settings(ctx: ProjectContext = Depends(reader), db: Session = Depend
     return {
         "project": orgs_routes.project_dict(project, ctx.role),
         "protection": {
+            "level": engine.mode(ctx.tenant_id),
             "mode": "simulation" if simulated else "enforcing",
             "message": ("Decisions are recorded as 'would block'. Nothing is actually "
                         "blocked until real enforcement is enabled." if simulated

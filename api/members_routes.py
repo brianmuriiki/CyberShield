@@ -6,9 +6,10 @@ from sqlalchemy.orm import Session
 from api.deps import get_db
 from api.session_auth import (AUDIT_ROLES, MANAGE_ROLES, READ_ROLES, CurrentUser,
                               OrgContext, current_user, org_access)
+from core import mailer
 from db import members
 from db.accounts import Conflict, LimitReached
-from db.models import User
+from db.models import Organisation, User
 
 router = APIRouter()
 read_org = org_access(*READ_ROLES)
@@ -48,8 +49,12 @@ def invite(body: InviteBody, response: Response, ctx: OrgContext = Depends(manag
                                            body.email, body.role)
     except ValueError as err:
         raise fail(err)
+    org = db.get(Organisation, ctx.org_id)
+    sent = mailer.deliver(mailer.invitation_message(
+        inv.email, org.name, ctx.user.name or ctx.user.email, inv.role, token,
+        inv.expires_at.date().isoformat()))
     response.headers["Cache-Control"] = "no-store"
-    return {"invitation": members.invitation_view(inv), "token": token,
+    return {"invitation": members.invitation_view(inv), "token": token, "email_sent": sent,
             "notice": "Give this token to the invitee. It cannot be shown again, "
                       f"works once, and expires in {members.INVITE_DAYS} days."}
 
@@ -73,6 +78,9 @@ def revoke_invitation(invitation_id: int, ctx: OrgContext = Depends(manage_org),
 def accept_invitation(body: AcceptBody, user: CurrentUser = Depends(current_user),
                       db: Session = Depends(get_db)):
     account = db.get(User, user.id)
+    if account.email_verified_at is None:
+        raise HTTPException(status_code=403,
+                            detail="Verify your email address before accepting an invitation")
     try:
         org, role = members.accept_invitation(db, account, body.token)
     except ValueError as err:
