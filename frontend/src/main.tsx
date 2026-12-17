@@ -10,6 +10,7 @@ import './dark-theme.css'
 import './motion.css'
 import './theme-controls.css'
 import './auth-portal.css'
+import './dashboard-redesign.css'
 
 const queryClient = new QueryClient({
   defaultOptions: { queries: { retry: false, staleTime: 15_000 } },

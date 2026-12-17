@@ -2,9 +2,8 @@ import { BrowserRouter, Route, Routes } from 'react-router-dom'
 import { AuthProvider } from './auth'
 import { Layout, RequireAuth } from './Layout'
 import { HomePage } from './pages/Home'
-import { LoginPage } from './pages/Login'
+import { AuthLayout } from './AuthLayout'
 import { NotFoundPage } from './pages/NotFound'
-import { RegisterPage } from './pages/Register'
 import { ProjectPage } from './pages/Project'
 import { OrganisationPage } from './pages/Organisation'
 import { AccountPage } from './pages/Account'
@@ -18,8 +17,8 @@ export default function App() {
       <ThemeProvider>
         <AuthProvider>
           <Routes>
-            <Route path="/login" element={<LoginPage />} />
-            <Route path="/register" element={<RegisterPage />} />
+            <Route path="/login" element={<AuthLayout />} />
+            <Route path="/register" element={<AuthLayout />} />
             <Route path="/forgot-password" element={<ForgotPasswordPage />} />
             <Route path="/reset-password" element={<ResetPasswordPage />} />
             <Route path="/verify-email" element={<VerifyEmailPage />} />
