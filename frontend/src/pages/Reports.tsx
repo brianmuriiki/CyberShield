@@ -2,6 +2,7 @@ import { useMemo, useState } from 'react'
 import { Link } from 'react-router-dom'
 import { useQuery } from '@tanstack/react-query'
 import { get } from '../api'
+import { csvCell } from '../csv'
 import type { AccountOverview } from '../types'
 
 type Bag = Record<string, any>
@@ -83,7 +84,7 @@ export function ReportsPage() {
       row.org_name, row.project_name, row.environment, STATUS[row.status]?.label ?? row.status,
       row.events, row.alerts, row.high, row.medium, row.low, row.restrictions, row.approvals,
       row.top_source, row.last_event_at ?? 'Never',
-    ])].map((line) => line.map((value) => `"${String(value ?? '').replaceAll('"', '""')}"`).join(',')).join('\n')
+    ])].map((line) => line.map(csvCell).join(',')).join('\n')
     const url = URL.createObjectURL(new Blob([csv], { type: 'text/csv' }))
     const anchor = document.createElement('a')
     anchor.href = url

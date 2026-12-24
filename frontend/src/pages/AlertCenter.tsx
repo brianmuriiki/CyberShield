@@ -2,6 +2,7 @@ import { useEffect, useState } from 'react'
 import { Link, useSearchParams } from 'react-router-dom'
 import { useQuery } from '@tanstack/react-query'
 import { get } from '../api'
+import { csvCell } from '../csv'
 
 type AlertRow = {
   id: number
@@ -85,7 +86,13 @@ export function AlertCenterPage() {
         pageOffset += page.length
         if (page.length === 0 || pageOffset >= result.total) break
       }
-      const csv = [['Alert', 'Threat', 'Source', 'Project', 'Risk', 'Response', 'State', 'Created'], ...all.map((a) => [a.id, a.detector, a.source_ip, a.project_name, a.risk_score, responseLabel(a), a.state, a.created_at])].map((row) => row.map((value) => `"${String(value ?? '').replaceAll('"', '""')}"`).join(',')).join('\n')
+      const csv = [
+        ['Alert', 'Threat', 'Source', 'Project', 'Risk', 'Response', 'State', 'Created'],
+        ...all.map((a) => [
+          a.id, a.detector, a.source_ip, a.project_name, a.risk_score,
+          responseLabel(a), a.state, a.created_at,
+        ]),
+      ].map((row) => row.map(csvCell).join(',')).join('\n')
       const url = URL.createObjectURL(new Blob([csv], { type: 'text/csv' }))
       const anchor = document.createElement('a')
       anchor.href = url
