@@ -96,7 +96,7 @@ def current_user(request: Request, db: Session = Depends(get_db)) -> CurrentUser
     return user
 
 
-def org_access(*roles):
+def org_access(*roles, allow_archived: bool = False):
     """The caller must belong to the organisation in the URL with one of these roles.
     Non-members get 404, so the existence of organisations is not revealed."""
     allowed = set(roles)
@@ -104,7 +104,8 @@ def org_access(*roles):
     def dependency(org_id: str, request: Request, db: Session = Depends(get_db)) -> OrgContext:
         user = authenticate_request(request, db)
         try:
-            found = get_org_membership(db, user.id, org_id)
+            found = get_org_membership(db, user.id, org_id,
+                                       include_archived=allow_archived)
         except SQLAlchemyError:
             raise _unavailable()
         if found is None:

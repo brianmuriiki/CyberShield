@@ -101,6 +101,19 @@ def invite_member(session: Session, org_id: str, inviter_id: int, inviter_role: 
     return inv, token
 
 
+def resend_invitation(session: Session, org_id: str, invitation_id: int,
+                      actor_id: int, actor_role: str, now=None):
+    now = now or utcnow()
+    inv = session.scalar(select(Invitation).where(
+        Invitation.id == invitation_id, Invitation.org_id == org_id,
+        Invitation.accepted_at.is_(None), Invitation.revoked_at.is_(None)))
+    if inv is None:
+        raise NotFound("invitation not found or no longer pending")
+    if inv.role == "owner" and actor_role != "owner":
+        raise Forbidden("only an owner can resend an invitation to become an owner")
+    return invite_member(session, org_id, actor_id, actor_role, inv.email, inv.role, now)
+
+
 def list_invitations(session: Session, org_id: str, now=None) -> list:
     """Invitations that are neither accepted nor revoked (expired ones are flagged)."""
     now = now or utcnow()

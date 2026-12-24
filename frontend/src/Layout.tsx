@@ -46,7 +46,7 @@ export function RequireAuth() {
   const location = useLocation()
   if (state.status === 'loading') return <p className="page muted">Loading…</p>
   if (state.status === 'unavailable') return <main className="narrow"><div className="card"><h1>CyberShield is not reachable</h1><p className="muted">The server did not answer. Check that it is running, then try again.</p><button onClick={() => void refresh()}>Try again</button></div></main>
-  if (state.status === 'anonymous') return <Navigate to="/login" replace state={{ from: location.pathname }} />
+  if (state.status === 'anonymous') return <Navigate to="/login" replace state={{ from: location.pathname + location.search + location.hash }} />
   return <Outlet />
 }
 
@@ -55,7 +55,6 @@ export function Layout() {
   const { theme, toggleTheme } = useTheme()
   const [mobileOpen, setMobileOpen] = useState(false)
   const [collapsed, setCollapsed] = useState(false)
-  const [orgId, setOrgId] = useState('')
   const [search, setSearch] = useState('')
   const searchRef = useRef<HTMLInputElement>(null)
   const location = useLocation()
@@ -78,8 +77,11 @@ export function Layout() {
   if (state.status !== 'ready') return null
   const user = state.me.user
   const organisations = overview.data?.organisations ?? []
+  const projectOrg = route.projectId
+    ? organisations.find((org) => org.projects.some((project) => project.project_id === route.projectId))
+    : undefined
   const activeOrg = organisations.find((org) => org.organisation.id === route.orgId)
-    ?? organisations.find((org) => org.organisation.id === orgId)
+    ?? projectOrg
     ?? organisations[0]
   const activeProject = activeOrg?.projects.find((project) => project.project_id === route.projectId)
     ?? organisations.flatMap((org) => org.projects).find((project) => project.project_id === route.projectId)
@@ -90,6 +92,8 @@ export function Layout() {
     ? 'Command Center'
     : location.pathname === '/alerts'
       ? 'Security monitoring'
+      : location.pathname === '/reports'
+        ? 'Reports'
       : location.pathname === '/account'
         ? 'Account'
         : route.projectId
@@ -117,19 +121,20 @@ export function Layout() {
       <label className="workspace-select" title={activeOrg?.organisation.name ?? 'Select workspace'}>
         <span className="workspace-avatar">{activeOrg?.organisation.name.slice(0, 2).toUpperCase() ?? 'CS'}</span>
         <span className="workspace-copy"><b>{activeOrg?.organisation.name ?? 'Your workspace'}</b><small>{activeProject?.name ?? 'Select a project'}</small></span>
-        <select aria-label="Select organisation" value={activeOrg?.organisation.id ?? ''} onChange={(event) => setOrgId(event.target.value)}>
+        <select aria-label="Select organisation" value={activeOrg?.organisation.id ?? ''} onChange={(event) => { const next = event.target.value; if (next) { navigate(`/orgs/${next}`); closeMobileNav() } }}>
           <option value="" disabled>Select workspace</option>
           {organisations.map((org) => <option key={org.organisation.id} value={org.organisation.id}>{org.organisation.name}</option>)}
         </select><span className="workspace-chevron">⌄</span>
       </label>
 
       <nav className="reference-nav" aria-label="Main navigation">
-        <div className="nav-label">WORKSPACE</div>
+        <div className="nav-label">MONITOR</div>
         <NavItem to="/" end icon="overview" label="Overview" onClick={closeMobileNav}/>
         <NavItem to="/alerts" icon="alerts" label="Alerts" count={overview.data?.totals.alerts_24h} onClick={closeMobileNav}/>
+        <NavItem to={projectPath('analytics')} icon="analytics" label="Attack analytics" onClick={closeMobileNav}/>
 
         <div className="nav-label nav-spaced">PROTECT</div>
-        <NavItem to={orgPath} icon="systems" label="Systems & projects" onClick={closeMobileNav}/>
+        <NavItem to={orgPath} icon="systems" label="Protected systems" onClick={closeMobileNav}/>
         {activeOrg?.projects.slice(0, 5).map((project) => <NavLink key={project.project_id} to={`/projects/${project.project_id}`} end title={project.name} className={({ isActive }) => `nav-link nested-project ${isActive ? 'active' : ''}`} onClick={closeMobileNav}>
           <i className={`project-status-dot ${project.status === 'connected' ? 'healthy' : project.status === 'silent' || project.status === 'no_key' ? 'warning' : ''}`}/>
           <span className="nav-text">{project.name}</span>
@@ -137,10 +142,13 @@ export function Layout() {
         <NavItem to={projectPath('integrations')} icon="integrations" label="Integrations" onClick={closeMobileNav}/>
         <NavItem to={projectPath('protection')} icon="protection" label="Policies & responses" count={overview.data?.totals.active_restrictions} onClick={closeMobileNav}/>
 
-        <div className="nav-label nav-spaced">ANALYZE</div>
-        <NavItem to={projectPath('analytics')} icon="analytics" label="Threat analytics" onClick={closeMobileNav}/>
+        <div className="nav-label nav-spaced">INTELLIGENCE</div>
+        <NavItem to={projectPath('models')} icon="project" label="Detection models" onClick={closeMobileNav}/>
+        <NavItem to="/reports" icon="account" label="Reports" onClick={closeMobileNav}/>
+
+        <div className="nav-label nav-spaced">WORKSPACE</div>
         {['owner', 'admin', 'auditor'].includes(activeOrg?.role ?? '') && <NavItem to={activeOrg ? `/orgs/${activeOrg.organisation.id}/audit` : '/'} icon="audit" label="Audit log" onClick={closeMobileNav}/>}
-        {['owner', 'admin'].includes(activeOrg?.role ?? '') && <NavItem to={activeOrg ? `/orgs/${activeOrg.organisation.id}/members` : '/account'} icon="admin" label="Members & access" onClick={closeMobileNav}/>}
+        {['owner', 'admin'].includes(activeOrg?.role ?? '') && <NavItem to={activeOrg ? `/orgs/${activeOrg.organisation.id}/members` : '/account'} icon="admin" label="Administration" onClick={closeMobileNav}/>}
       </nav>
 
       <div className="sidebar-bottom reference-sidebar-bottom">

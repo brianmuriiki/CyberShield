@@ -62,6 +62,8 @@ function SignInForm({ onSwitch, initialError }: { onSwitch: () => void; initialE
 function RegisterForm({ onSwitch }: { onSwitch: () => void }) {
   const { register } = useAuth()
   const navigate = useNavigate()
+  const location = useLocation()
+  const from = (location.state as { from?: string } | null)?.from ?? '/'
   const [name, setName] = useState('')
   const [email, setEmail] = useState('')
   const [password, setPassword] = useState('')
@@ -74,7 +76,7 @@ function RegisterForm({ onSwitch }: { onSwitch: () => void }) {
     event.preventDefault()
     if (password !== confirmPassword) { setError('Passwords do not match.'); return }
     setBusy(true); setError(null)
-    try { await register(email, password, name); navigate('/', { replace: true }) }
+    try { await register(email, password, name); navigate(from, { replace: true }) }
     catch (err) { setError(err instanceof Error ? err.message : 'Could not create the account'); setBusy(false) }
   }
 
@@ -95,7 +97,8 @@ function RegisterForm({ onSwitch }: { onSwitch: () => void }) {
 
 export function AuthLayout() {
   const { state, refresh } = useAuth()
-  const { pathname, search } = useLocation()
+  const location = useLocation()
+  const { pathname, search } = location
   const navigate = useNavigate()
   const mode = pathname === '/register' ? 'register' : 'login'
   const tilt = useRef<HTMLDivElement>(null)
@@ -121,7 +124,8 @@ export function AuthLayout() {
   }
   function rest() { tilt.current?.style.setProperty('--rx', '0deg'); tilt.current?.style.setProperty('--ry', '0deg') }
 
-  if (state.status === 'ready') return <Navigate to="/" replace/>
+  const from = (location.state as { from?: string } | null)?.from ?? '/'
+  if (state.status === 'ready') return <Navigate to={from} replace/>
   if (state.status === 'loading') return <main className="auth-scene"><p>Loading your secure sign-in…</p></main>
   if (state.status === 'unavailable') return <main className="auth-scene"><section className="badge-unavailable"><h1>CyberShield is not reachable</h1><p>The server did not answer. Check that it is running, then try again.</p><button onClick={() => void refresh()}>Try again</button></section></main>
 
@@ -130,8 +134,8 @@ export function AuthLayout() {
     <div onPointerMove={move} onPointerLeave={rest}>
       <div className="badge-float"><div className="badge-tilt" ref={tilt}>
         <div className={`badge-flip${mode === 'register' ? ' is-back' : ''}`}>
-          <div className="badge-face front" inert={mode !== 'login'}><SignInForm initialError={initialError} onSwitch={() => navigate('/register')}/></div>
-          <div className="badge-face back" inert={mode !== 'register'}><RegisterForm onSwitch={() => navigate('/login')}/></div>
+          <div className="badge-face front" inert={mode !== 'login'}><SignInForm initialError={initialError} onSwitch={() => navigate('/register', { state: location.state })}/></div>
+          <div className="badge-face back" inert={mode !== 'register'}><RegisterForm onSwitch={() => navigate('/login', { state: location.state })}/></div>
         </div>
       </div></div>
     </div>

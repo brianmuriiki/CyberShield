@@ -4,7 +4,7 @@ from pydantic import BaseModel, Field
 
 from api.session_auth import (AUDIT_ROLES, OPERATE_ROLES, READ_ROLES, ProjectContext,
                               project_access)
-from core.response.engine import engine
+from core.response.engine import EnforcementError, engine
 
 router = APIRouter(prefix="/projects/{project_id}")
 reader = project_access(*READ_ROLES)
@@ -79,6 +79,8 @@ def approve_block(body: UnblockBody, ctx: ProjectContext = Depends(operator)):
     try:
         result = engine.approve(ctx.tenant_id, body.system_id, body.source_ip,
                                 actor=ctx.actor)
+    except EnforcementError as err:
+        raise HTTPException(status_code=502, detail=str(err))
     except ValueError as err:
         raise HTTPException(status_code=409, detail=str(err))
     if result is None:

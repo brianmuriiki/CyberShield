@@ -25,7 +25,7 @@ from db.models import AuditLog, User, utcnow
 from db.users import (SESSION_HOURS, EmailTaken, WrongPassword, authenticate,
                       change_own_password, clean_display_name, create_session,
                       create_user, find_user, hash_password, normalise_email,
-                      revoke_session)
+                      revoke_session, update_display_name)
 
 router = APIRouter(prefix="/auth")
 login_throttle = LoginThrottle()
@@ -68,6 +68,10 @@ class LoginBody(BaseModel):
 class PasswordBody(BaseModel):
     current_password: str = Field(min_length=1, max_length=128)
     new_password: str = Field(min_length=1, max_length=128)
+
+
+class ProfileBody(BaseModel):
+    name: str = Field(max_length=100)
 
 
 def client_ip(request: Request) -> str:
@@ -181,6 +185,18 @@ def me(response: Response, user: CurrentUser = Depends(current_user),
     response.headers["Cache-Control"] = "no-store"
     return {"user": user_info(db.get(User, user.id)),
             "memberships": memberships_for(db, user.id)}
+
+
+@router.patch("/me")
+def update_me(body: ProfileBody, user: CurrentUser = Depends(current_user),
+              db: Session = Depends(get_db)):
+    try:
+        updated = update_display_name(db, user.id, body.name)
+    except ValueError as err:
+        raise HTTPException(status_code=422, detail=str(err))
+    except SQLAlchemyError:
+        raise HTTPException(status_code=503, detail="Authentication service unavailable")
+    return {"user": user_info(updated)}
 
 
 @router.post("/change-password")

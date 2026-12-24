@@ -3,8 +3,10 @@ saves each message as a private file instead of sending it. A real sender (SMTP 
 email provider) is another class with the same method."""
 import logging
 import os
+import smtplib
 from dataclasses import dataclass
 from datetime import datetime, timezone
+from email.message import EmailMessage
 from pathlib import Path
 from typing import Optional
 
@@ -32,6 +34,7 @@ class Message:
 class ConsoleMailer:
     """Development only: writes each message to data/outbox. The files contain live
     links, so they are private (mode 600) and git-ignored."""
+    channel = "outbox"
 
     def __init__(self, directory=None):
         self.directory = Path(directory) if directory else ROOT / "data" / "outbox"
@@ -46,8 +49,56 @@ class ConsoleMailer:
         log.info("Email '%s' for %s saved in the development outbox", message.kind, message.to)
 
 
+class SmtpMailer:
+    """Sends messages through an operator-configured SMTP server.
+
+    Enabled only when CYBERSHIELD_SMTP_HOST is set, so local development keeps
+    using the safe outbox by default. Credentials stay in the environment.
+    """
+    channel = "smtp"
+
+    def __init__(self, host, port=587, username=None, password=None, sender=None,
+                 starttls=True, use_ssl=False, timeout=10):
+        if not host:
+            raise ValueError("SMTP host is required")
+        self.host = str(host)
+        self.port = int(port)
+        self.username = username or None
+        self.password = password or None
+        self.sender = sender or self.username or f"noreply@{self.host}"
+        self.starttls = bool(starttls) and not bool(use_ssl)
+        self.use_ssl = bool(use_ssl)
+        self.timeout = float(timeout)
+
+    def _compose(self, message: Message) -> EmailMessage:
+        email = EmailMessage()
+        email["From"] = self.sender
+        email["To"] = message.to
+        email["Subject"] = message.subject
+        email.set_content(message.body)
+        return email
+
+    def _connect(self):
+        if self.use_ssl:
+            return smtplib.SMTP_SSL(self.host, self.port, timeout=self.timeout)
+        return smtplib.SMTP(self.host, self.port, timeout=self.timeout)
+
+    def send(self, message: Message):
+        email = self._compose(message)
+        with self._connect() as client:
+            client.ehlo()
+            if self.starttls:
+                client.starttls()
+                client.ehlo()
+            if self.username:
+                client.login(self.username, self.password or "")
+            client.send_message(email)
+        log.info("Email '%s' sent to %s via SMTP", message.kind, message.to)
+
+
 class MemoryMailer:
     """For tests. Set .fail = True to simulate a mail server outage."""
+    channel = "memory"
 
     def __init__(self):
         self.sent = []
@@ -59,19 +110,59 @@ class MemoryMailer:
         self.sent.append(message)
 
 
+def _env_flag(name: str, default: bool) -> bool:
+    value = os.environ.get(name)
+    if value is None:
+        return default
+    return value.strip().lower() not in {"", "0", "false", "no", "off"}
+
+
+def mailer_from_env():
+    """Choose the mailer from the environment: SMTP when configured, else outbox."""
+    host = os.environ.get("CYBERSHIELD_SMTP_HOST", "").strip()
+    if not host:
+        return ConsoleMailer()
+    port = int(os.environ.get("CYBERSHIELD_SMTP_PORT", "465" if
+                              _env_flag("CYBERSHIELD_SMTP_SSL", False) else "587"))
+    use_ssl = _env_flag("CYBERSHIELD_SMTP_SSL", port == 465)
+    starttls = _env_flag("CYBERSHIELD_SMTP_STARTTLS", not use_ssl)
+    username = os.environ.get("CYBERSHIELD_SMTP_USERNAME") or None
+    password = os.environ.get("CYBERSHIELD_SMTP_PASSWORD") or None
+    sender = os.environ.get("CYBERSHIELD_MAIL_FROM") or username
+    return SmtpMailer(host, port=port, username=username, password=password,
+                      sender=sender, starttls=starttls, use_ssl=use_ssl,
+                      timeout=float(os.environ.get("CYBERSHIELD_SMTP_TIMEOUT", "10")))
+
+
 _current: Optional[object] = None
 
 
 def get_mailer():
     global _current
     if _current is None:
-        _current = ConsoleMailer()
+        _current = mailer_from_env()
     return _current
 
 
 def set_mailer(mailer):
     global _current
     _current = mailer
+
+
+def delivery_channel() -> str:
+    """How the configured mailer delivers: outbox (development), memory, or custom."""
+    return getattr(get_mailer(), "channel", "custom")
+
+
+def delivery_metadata() -> dict:
+    """Only surface delivery details that change what the message means to the user.
+
+    In development the outbox writes a local file instead of sending mail, so the UI
+    must say so. Real delivery channels keep the existing response shape.
+    """
+    if delivery_channel() == "outbox":
+        return {"delivery": "outbox"}
+    return {}
 
 
 def deliver(message: Message) -> bool:

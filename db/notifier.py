@@ -24,7 +24,8 @@ def kind_of(decision, info) -> Optional[str]:
     state = info.get("state")
     if state == "pending_approval":
         return "approvals"
-    if decision.action == "temp_block" and state in ("would_apply", "applied"):
+    if decision.action == "temp_block" and state in ("would_apply", "applied",
+                                                       "enforcement_failed"):
         return "blocks"
     return None
 

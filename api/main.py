@@ -16,6 +16,7 @@ from api.session_routes import router as session_router
 from api.analysis_routes import router as analysis_router
 from api.email_routes import router as email_router
 from api.protection_routes import router as protection_router
+from api.dashboard_routes import global_router as global_alerts_router
 from api.dashboard_routes import router as dashboard_router
 from api.safety_routes import router as safety_router
 from core.detection.detector import Detector
@@ -24,7 +25,7 @@ from core.features.nslkdd import validate_features
 from core.features.redis_window import RedisLoginWindow
 from core.features.windows import LoginWindow, hash_username
 from core.redis_client import RedisHandle
-from core.response.engine import engine
+from core.response.engine import adapter_from_env, engine
 from core.response.policy import decide, decide_network
 from core.schema.events import AnalyzeRequest, LoginRequest, UnifiedEvent
 from db.base import SessionLocal
@@ -52,6 +53,9 @@ async def retention_loop():
 async def lifespan(_app):
     """At startup, attach the database, restore state and start the retention job."""
     engine.store = SqlStore(SessionLocal)
+    engine.adapter = adapter_from_env()
+    log.info("Enforcement adapter: %s", "simulated" if engine.adapter.simulated
+             else getattr(engine.adapter, "channel", "real"))
     notifier.configure(SessionLocal)
     recorder.configure(SessionLocal, on_alert=notifier.alert_created)
     redis_handle = RedisHandle.from_env()
@@ -73,6 +77,7 @@ async def lifespan(_app):
 app = FastAPI(title="CyberShield", version="0.4.0", lifespan=lifespan)
 app.include_router(safety_router)
 app.include_router(dashboard_router)
+app.include_router(global_alerts_router)
 app.include_router(auth_router)
 app.include_router(orgs_router)
 app.include_router(members_router)

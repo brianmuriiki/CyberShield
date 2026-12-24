@@ -46,17 +46,3 @@ class LoginRequest(BaseModel):
     def must_be_valid_ip(cls, value: str) -> str:
         ipaddress.ip_address(value)
         return value
-
-
-class LoginRequest(BaseModel):
-    """A login attempt reported by a customer's system. Never send passwords."""
-    system_id: str = Field(min_length=1, max_length=100)
-    source_ip: str
-    username: str = Field(min_length=1, max_length=200)
-    success: bool
-
-    @field_validator("source_ip")
-    @classmethod
-    def must_be_valid_ip(cls, value: str) -> str:
-        ipaddress.ip_address(value)
-        return value

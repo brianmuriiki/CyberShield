@@ -41,6 +41,18 @@ def fail(err: ValueError) -> HTTPException:
 
 
 # ---------- invitations ----------
+def invitation_response(db: Session, ctx: OrgContext, inv, token, response: Response):
+    org = db.get(Organisation, ctx.org_id)
+    sent = mailer.deliver(mailer.invitation_message(
+        inv.email, org.name, ctx.user.name or ctx.user.email, inv.role, token,
+        inv.expires_at.date().isoformat()))
+    response.headers["Cache-Control"] = "no-store"
+    return {"invitation": members.invitation_view(inv), "token": token,
+            "email_sent": sent, "email_delivery": mailer.delivery_channel(),
+            "notice": "Give this token to the invitee. It cannot be shown again, "
+                      f"works once, and expires in {members.INVITE_DAYS} days."}
+
+
 @router.post("/orgs/{org_id}/invitations", status_code=201)
 def invite(body: InviteBody, response: Response, ctx: OrgContext = Depends(manage_org),
            db: Session = Depends(get_db)):
@@ -49,14 +61,18 @@ def invite(body: InviteBody, response: Response, ctx: OrgContext = Depends(manag
                                            body.email, body.role)
     except ValueError as err:
         raise fail(err)
-    org = db.get(Organisation, ctx.org_id)
-    sent = mailer.deliver(mailer.invitation_message(
-        inv.email, org.name, ctx.user.name or ctx.user.email, inv.role, token,
-        inv.expires_at.date().isoformat()))
-    response.headers["Cache-Control"] = "no-store"
-    return {"invitation": members.invitation_view(inv), "token": token, "email_sent": sent,
-            "notice": "Give this token to the invitee. It cannot be shown again, "
-                      f"works once, and expires in {members.INVITE_DAYS} days."}
+    return invitation_response(db, ctx, inv, token, response)
+
+
+@router.post("/orgs/{org_id}/invitations/{invitation_id}/resend", status_code=201)
+def resend(invitation_id: int, response: Response,
+           ctx: OrgContext = Depends(manage_org), db: Session = Depends(get_db)):
+    try:
+        inv, token = members.resend_invitation(
+            db, ctx.org_id, invitation_id, ctx.user.id, ctx.role)
+    except ValueError as err:
+        raise fail(err)
+    return invitation_response(db, ctx, inv, token, response)
 
 
 @router.get("/orgs/{org_id}/invitations")

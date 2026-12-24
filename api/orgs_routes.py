@@ -8,9 +8,11 @@ from sqlalchemy.orm import Session
 from api.deps import get_db
 from api.session_auth import (MANAGE_ROLES, READ_ROLES, CurrentUser, OrgContext,
                               ProjectContext, current_user, org_access, project_access)
-from db.accounts import (Conflict, LimitReached, count_projects, create_organisation,
-                         create_project, list_members, list_projects, list_user_orgs,
-                         set_archived, update_project)
+from db.accounts import (Conflict, LimitReached, archive_organisation, count_projects,
+                         create_organisation, create_project, delete_project,
+                         list_members, list_projects, list_user_orgs,
+                         restore_organisation, set_archived, update_organisation,
+                         update_project)
 from db.keys import create_api_key, list_keys, revoke_key
 from db.models import Organisation, Tenant
 from db.users import aware
@@ -20,9 +22,12 @@ MAX_KEYS_PER_PROJECT = 20
 
 read_org = org_access(*READ_ROLES)
 manage_org = org_access(*MANAGE_ROLES)
+own_org = org_access("owner")
+own_org_any_state = org_access("owner", allow_archived=True)
 read_project = project_access(*READ_ROLES)
 manage_project = project_access(*MANAGE_ROLES)
 manage_project_any_state = project_access(*MANAGE_ROLES, allow_archived=True)
+own_project_any_state = project_access("owner", allow_archived=True)
 
 
 class OrgBody(BaseModel):
@@ -57,6 +62,7 @@ def fail(err: ValueError) -> HTTPException:
 
 def org_dict(org, role, **extra) -> dict:
     return {"id": org.id, "name": org.name, "plan": org.plan, "role": role,
+            "archived": org.status != "active",
             "created_at": iso(org.created_at), **extra}
 
 
@@ -72,8 +78,10 @@ def project_dict(project, role=None) -> dict:
 
 # ---------- organisations ----------
 @router.get("/orgs")
-def my_organisations(user: CurrentUser = Depends(current_user), db: Session = Depends(get_db)):
-    rows = list_user_orgs(db, user.id)
+def my_organisations(include_archived: bool = False,
+                     user: CurrentUser = Depends(current_user),
+                     db: Session = Depends(get_db)):
+    rows = list_user_orgs(db, user.id, include_archived=include_archived)
     counts = count_projects(db, [org.id for org, _ in rows])
     return {"organisations": [org_dict(org, m.role, projects=counts.get(org.id, 0))
                               for org, m in rows]}
@@ -96,6 +104,32 @@ def get_org(include_archived: bool = False, ctx: OrgContext = Depends(read_org),
     projects = [project_dict(p) for p in list_projects(db, ctx.org_id, include_archived)]
     return {"organisation": org_dict(org, ctx.role), "projects": projects,
             "members": len(list_members(db, ctx.org_id))}
+
+
+@router.patch("/orgs/{org_id}")
+def edit_org(body: OrgBody, ctx: OrgContext = Depends(manage_org),
+             db: Session = Depends(get_db)):
+    org = db.get(Organisation, ctx.org_id)
+    try:
+        update_organisation(db, org, body.name, actor=ctx.actor)
+    except ValueError as err:
+        raise fail(err)
+    return {"organisation": org_dict(org, ctx.role)}
+
+
+@router.delete("/orgs/{org_id}")
+def delete_org(ctx: OrgContext = Depends(own_org), db: Session = Depends(get_db)):
+    org = db.get(Organisation, ctx.org_id)
+    archive_organisation(db, org, actor=ctx.actor)
+    return {"deleted": True}
+
+
+@router.post("/orgs/{org_id}/restore")
+def restore_org(ctx: OrgContext = Depends(own_org_any_state),
+                db: Session = Depends(get_db)):
+    org = db.get(Organisation, ctx.org_id)
+    restore_organisation(db, org, actor=ctx.actor)
+    return {"organisation": org_dict(org, ctx.role)}
 
 
 @router.get("/orgs/{org_id}/projects")
@@ -159,6 +193,17 @@ def restore_project(ctx: ProjectContext = Depends(manage_project_any_state),
     except ValueError as err:
         raise fail(err)
     return {"project": project_dict(project, ctx.role)}
+
+
+@router.delete("/projects/{project_id}")
+def delete_project_route(ctx: ProjectContext = Depends(own_project_any_state),
+                         db: Session = Depends(get_db)):
+    project = db.get(Tenant, ctx.project_id)
+    try:
+        delete_project(db, project, actor=ctx.actor)
+    except ValueError as err:
+        raise fail(err)
+    return {"deleted": True}
 
 
 # ---------- project API keys (for sending events) ----------

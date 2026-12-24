@@ -51,15 +51,15 @@ def system_status(last, has_key, now) -> str:
 def project_settings(ctx: ProjectContext = Depends(reader), db: Session = Depends(get_db)):
     project = db.get(Tenant, ctx.project_id)
     info = calibration()
-    simulated = engine.adapter.simulated
+    enforcing = engine.enforcing(ctx.tenant_id)
     return {
         "project": orgs_routes.project_dict(project, ctx.role),
         "protection": {
             "level": engine.mode(ctx.tenant_id),
-            "mode": "simulation" if simulated else "enforcing",
-            "message": ("Decisions are recorded as 'would block'. Nothing is actually "
-                        "blocked until real enforcement is enabled." if simulated
-                        else "Decisions are enforced."),
+            "mode": "enforcing" if enforcing else "simulation",
+            "message": ("Decisions are enforced through the configured adapter." if enforcing
+                        else "Decisions are recorded as 'would block'. Nothing is actually "
+                             "blocked until real enforcement is enabled."),
         },
         "approvals": {
             "required": engine.approval_required(ctx.tenant_id),
@@ -121,7 +121,7 @@ def project_integrations(ctx: ProjectContext = Depends(reader), db: Session = De
         "systems": systems,
         "setup": {"has_api_key": any(not k["revoked"] for k in keys),
                   "first_event_received": bool(last_events),
-                  "mode": "simulation" if engine.adapter.simulated else "enforcing"},
+                  "mode": "enforcing" if engine.enforcing(pid) else "simulation"},
     }
     if ctx.role in MANAGE_ROLES:        # key details are for owners and admins only
         result["keys"] = [{"id": k["id"], "system_id": k["system_id"],

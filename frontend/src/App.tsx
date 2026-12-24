@@ -7,8 +7,9 @@ import { NotFoundPage } from './pages/NotFound'
 import { ProjectPage } from './pages/Project'
 import { OrganisationPage } from './pages/Organisation'
 import { AccountPage } from './pages/Account'
-import { ForgotPasswordPage, ResetPasswordPage, VerifyEmailPage } from './pages/EmailFlows'
+import { AcceptInvitePage, ForgotPasswordPage, ResetPasswordPage, VerifyEmailPage } from './pages/EmailFlows'
 import { AlertCenterPage } from './pages/AlertCenter'
+import { ReportsPage } from './pages/Reports'
 import { ThemeProvider } from './theme'
 
 export default function App() {
@@ -23,9 +24,11 @@ export default function App() {
             <Route path="/reset-password" element={<ResetPasswordPage />} />
             <Route path="/verify-email" element={<VerifyEmailPage />} />
             <Route element={<RequireAuth />}>
+              <Route path="/accept-invite" element={<AcceptInvitePage />} />
               <Route element={<Layout />}>
                 <Route index element={<HomePage />} />
                 <Route path="alerts" element={<AlertCenterPage />} />
+                <Route path="reports" element={<ReportsPage />} />
                 <Route path="projects/:projectId/:section?" element={<ProjectPage />} />
                 <Route path="orgs/:orgId/:section?" element={<OrganisationPage />} />
                 <Route path="account" element={<AccountPage />} />

@@ -9,7 +9,8 @@ from db.models import Alert, Event
 log = logging.getLogger("cybershield.recorder")
 
 # Enforcement states that deserve an alert, always.
-ALERT_ALWAYS = {"would_apply", "applied", "downgraded_block_cap"}
+ALERT_ALWAYS = {"would_apply", "applied", "downgraded_block_cap",
+                "enforcement_failed"}
 # States that can repeat on every request: alert at most once per window.
 ALERT_THROTTLED = {"skipped_allowlisted", "pending_approval", "block_dismissed", "observed"}
 THROTTLE_SECONDS = 600

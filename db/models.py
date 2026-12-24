@@ -177,6 +177,8 @@ class TenantSettings(Base):
     __tablename__ = "tenant_settings"
     tenant_id: Mapped[str] = mapped_column(ForeignKey("tenants.id"), primary_key=True)
     approve_blocks: Mapped[bool] = mapped_column(Boolean, default=False)
+    enforce_blocks: Mapped[bool] = mapped_column(
+        Boolean, default=False, server_default=expression.false())
     observe_only: Mapped[bool] = mapped_column(
         Boolean, default=False, server_default=expression.false())
     notify_approvals: Mapped[bool] = mapped_column(

@@ -129,6 +129,20 @@ def create_user(session: Session, email: str, password: str, name: str = "",
     return user
 
 
+def update_display_name(session: Session, user_id: int, name: str) -> User:
+    user = session.get(User, user_id)
+    if user is None or not user.is_active:
+        raise ValueError("no such user")
+    clean = clean_display_name(name)
+    if clean == user.name:
+        return user
+    user.name = clean
+    session.add(AuditLog(actor=f"user:{user_id}", event="profile_updated",
+                         details={"user_id": user_id}))
+    session.commit()
+    return user
+
+
 def authenticate(session: Session, email, password) -> Optional[User]:
     """Return the user if the email and password are right and the account is usable."""
     user = find_user(session, email)

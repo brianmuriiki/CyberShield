@@ -7,8 +7,11 @@ from typing import Optional
 from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
-from db.models import (AuditLog, Membership, Organisation, Tenant, TenantSettings, User,
-                       utcnow)
+from sqlalchemy import delete
+
+from db.models import (Alert, AllowlistEntry, ApiKey, Approval, AuditLog, Event,
+                       Membership, Organisation, Restriction, System, Tenant,
+                       TenantSettings, User, utcnow)
 
 ORG_ROLES = ("owner", "admin", "analyst", "auditor")
 ENVIRONMENTS = ("production", "staging", "development")
@@ -80,22 +83,57 @@ def create_organisation(session: Session, user_id: int, name: str,
     return org
 
 
-def get_org_membership(session: Session, user_id: int, org_id: str):
-    """Return (organisation, membership) if the user belongs to an active organisation."""
-    row = session.execute(
-        select(Organisation, Membership)
-        .join(Membership, Membership.org_id == Organisation.id)
-        .where(Membership.user_id == user_id, Organisation.id == org_id,
-               Organisation.status == "active")).first()
+def update_organisation(session: Session, org: Organisation, name: str,
+                        actor: str = "cli") -> Organisation:
+    clean = clean_name(name, "organisation name")
+    if clean != org.name:
+        old = org.name
+        org.name = clean
+        session.add(AuditLog(org_id=org.id, actor=actor, event="organisation_renamed",
+                             details={"from": old, "to": clean}))
+        session.commit()
+    return org
+
+
+def archive_organisation(session: Session, org: Organisation,
+                         actor: str = "cli") -> Organisation:
+    if org.status == "active":
+        org.status = "archived"
+        session.add(AuditLog(org_id=org.id, actor=actor, event="organisation_archived",
+                             details={"name": org.name}))
+        session.commit()
+    return org
+
+
+def restore_organisation(session: Session, org: Organisation,
+                         actor: str = "cli") -> Organisation:
+    if org.status != "active":
+        org.status = "active"
+        session.add(AuditLog(org_id=org.id, actor=actor, event="organisation_restored",
+                             details={"name": org.name}))
+        session.commit()
+    return org
+
+
+def get_org_membership(session: Session, user_id: int, org_id: str,
+                       include_archived: bool = False):
+    """Return (organisation, membership) if the user belongs to this organisation."""
+    query = (select(Organisation, Membership)
+             .join(Membership, Membership.org_id == Organisation.id)
+             .where(Membership.user_id == user_id, Organisation.id == org_id))
+    if not include_archived:
+        query = query.where(Organisation.status == "active")
+    row = session.execute(query).first()
     return (row[0], row[1]) if row else None
 
 
-def list_user_orgs(session: Session, user_id: int) -> list:
-    rows = session.execute(
-        select(Organisation, Membership)
-        .join(Membership, Membership.org_id == Organisation.id)
-        .where(Membership.user_id == user_id, Organisation.status == "active")
-        .order_by(Organisation.name, Organisation.id)).all()
+def list_user_orgs(session: Session, user_id: int, include_archived: bool = False) -> list:
+    query = (select(Organisation, Membership)
+             .join(Membership, Membership.org_id == Organisation.id)
+             .where(Membership.user_id == user_id))
+    if not include_archived:
+        query = query.where(Organisation.status == "active")
+    rows = session.execute(query.order_by(Organisation.name, Organisation.id)).all()
     return [(org, membership) for org, membership in rows]
 
 
@@ -202,6 +240,23 @@ def update_project(session: Session, project: Tenant, name=None, environment=Non
                              event="project_updated", details={"changed": sorted(changes)}))
         session.commit()
     return project
+
+
+def delete_project(session: Session, project: Tenant, actor: str = "cli") -> None:
+    """Permanently remove an archived project and its project-scoped data.
+    Organisation audit entries are kept; their tenant reference is cleared."""
+    if project.archived_at is None:
+        raise Conflict("archive the project before deleting it")
+    pid, org_id, name = project.id, project.org_id, project.name
+    for model in (AllowlistEntry, Approval, Restriction, Alert, Event, ApiKey, System,
+                  TenantSettings):
+        session.execute(delete(model).where(model.tenant_id == pid))
+    session.execute(AuditLog.__table__.update().where(
+        AuditLog.tenant_id == pid).values(tenant_id=None))
+    session.delete(project)
+    session.add(AuditLog(org_id=org_id, tenant_id=None, actor=actor,
+                         event="project_deleted", details={"project_id": pid, "name": name}))
+    session.commit()
 
 
 def set_archived(session: Session, project: Tenant, archived: bool,

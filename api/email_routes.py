@@ -15,7 +15,7 @@ router = APIRouter(prefix="/auth")
 forgot_limiter = RateLimiter(limit=5, window=3600)           # per address
 token_limiter = RateLimiter(limit=30, window=60)             # per address
 verify_request_limiter = RateLimiter(limit=5, window=3600)   # per account
-GENERIC = "If that address belongs to an account, we have sent an email to it."
+GENERIC = "If that address belongs to an account, a reset email has been prepared."
 
 
 class EmailBody(BaseModel):
@@ -49,8 +49,9 @@ def request_verification(user: CurrentUser = Depends(current_user), db: Session 
     except email_flows.TooManyRequests:
         raise too_many(3600)
     if token is None:
-        return {"already_verified": True}
-    return {"sent": mailer.deliver(mailer.verification_message(account.email, account.name, token))}
+        return {"already_verified": True, **mailer.delivery_metadata()}
+    return {"sent": mailer.deliver(mailer.verification_message(account.email, account.name, token)),
+            **mailer.delivery_metadata()}
 
 
 @router.post("/verify-email")
@@ -70,7 +71,7 @@ def forgot_password(body: EmailBody, request: Request, db: Session = Depends(get
     if found is not None:
         user, token = found
         mailer.deliver(mailer.reset_message(user.email, user.name, token))
-    return {"message": GENERIC}
+    return {"message": GENERIC, **mailer.delivery_metadata()}
 
 
 @router.post("/reset-password")

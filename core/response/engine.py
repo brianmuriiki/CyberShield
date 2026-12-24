@@ -4,6 +4,9 @@ so it survives restarts. Single process only."""
 import ipaddress
 import logging
 import math
+import os
+import shlex
+import subprocess
 import threading
 import time
 from collections import deque
@@ -74,6 +77,66 @@ class SimulatedAdapter(OutputAdapter):
         self.history.append(("would_revert", r.action, r.source_ip))
 
 
+class CommandAdapter(OutputAdapter):
+    """Real enforcement through operator-configured commands.
+
+    Commands run without a shell; placeholders become individual arguments:
+    {tenant_id}, {system_id}, {source_ip}, {action}, {risk_score}, {expires_at}.
+    Both an enforce and a revert command are required so every action is reversible.
+    """
+    simulated = False
+    channel = "command"
+
+    def __init__(self, enforce_command, revert_command, timeout=5.0):
+        self.enforce_command = self._parse(enforce_command, "enforce command")
+        self.revert_command = self._parse(revert_command, "revert command")
+        self.timeout = float(timeout)
+        if self.timeout <= 0:
+            raise ValueError("timeout must be positive")
+
+    @staticmethod
+    def _parse(template, label):
+        if not isinstance(template, str) or not template.strip():
+            raise ValueError(f"{label} is required")
+        try:
+            parts = tuple(shlex.split(template))
+        except ValueError as err:
+            raise ValueError(f"{label} is not valid: {err}") from err
+        if not parts:
+            raise ValueError(f"{label} is required")
+        return parts
+
+    def _run(self, template, r):
+        values = {
+            "tenant_id": r.tenant_id, "system_id": r.system_id,
+            "source_ip": r.source_ip, "action": r.action,
+            "risk_score": r.risk_score, "expires_at": iso(r.expires_at),
+        }
+        try:
+            args = [part.format_map(values) for part in template]
+        except (KeyError, ValueError) as err:
+            raise RuntimeError(f"invalid adapter command placeholder: {err}") from err
+        try:
+            result = subprocess.run(args, capture_output=True, text=True, check=False,
+                                    timeout=self.timeout)
+        except (OSError, subprocess.SubprocessError) as err:
+            raise RuntimeError(f"adapter command failed: {err}") from err
+        if result.returncode != 0:
+            lines = (result.stderr or result.stdout or "").strip().splitlines()
+            message = lines[0] if lines else "no output"
+            raise RuntimeError(f"adapter command exited {result.returncode}: {message[:200]}")
+
+    def enforce(self, r):
+        self._run(self.enforce_command, r)
+
+    def revert(self, r):
+        self._run(self.revert_command, r)
+
+
+class EnforcementError(RuntimeError):
+    """Raised when a real enforcement action could not be applied."""
+
+
 class ResponseEngine:
     def __init__(self, adapter=None, max_blocks_per_minute=MAX_BLOCKS_PER_MINUTE, store=None):
         self.adapter = adapter or SimulatedAdapter()
@@ -93,6 +156,7 @@ class ResponseEngine:
             self._pending = {}        # (tenant, system, ip) -> pending approval
             self._dismissed = {}      # (tenant, system, ip) -> do not ask until
             self.persist_errors = 0
+            self.adapter_errors = 0
             self._log_seen = {}
             if hasattr(self.adapter, "history"):
                 self.adapter.history.clear()
@@ -118,6 +182,7 @@ class ResponseEngine:
                 entry = self._settings.setdefault(tenant, {})
                 entry["approve_blocks"] = bool(values.get("approve_blocks", False))
                 entry["observe_only"] = bool(values.get("observe_only", False))
+                entry["enforce_blocks"] = bool(values.get("enforce_blocks", False))
             for d in data.get("restrictions", []):
                 r = Restriction(**d)
                 self._restrictions[(r.tenant_id, r.system_id, r.source_ip)] = r
@@ -172,24 +237,70 @@ class ResponseEngine:
             return False
         return any(ip in net for net in self._allow.get(tenant_id, []))
 
+    # ---------- ad adapter calls ----------
+    def _note_adapter_error(self, r, operation, err, now):
+        self.adapter_errors += 1
+        log.error("enforcement adapter %s failed for %s %s: %s", operation,
+                  r.system_id, r.source_ip, err)
+        self._log_throttled(
+            (r.tenant_id, f"adapter_{operation}_failed", r.system_id, r.source_ip), 60, now,
+            r.tenant_id, f"adapter_{operation}_failed", system_id=r.system_id,
+            source_ip=r.source_ip, action=r.action, error=str(err)[:200])
+
+    def _call_enforce(self, restriction, real, now):
+        if not real:
+            if self.adapter.simulated:
+                self.adapter.enforce(restriction)
+            return True
+        try:
+            self.adapter.enforce(restriction)
+            return True
+        except Exception as err:
+            self._note_adapter_error(restriction, "enforce", err, now)
+            return False
+
+    def _call_revert(self, restriction, real, now):
+        if not real:
+            if self.adapter.simulated:
+                self.adapter.revert(restriction)
+            return True
+        try:
+            self.adapter.revert(restriction)
+            return True
+        except Exception as err:
+            self._note_adapter_error(restriction, "revert", err, now)
+            return False
+
     # ---------- protection mode ----------
-    MODES = ("observe", "simulate", "approve")
+    @property
+    def MODES(self):
+        return (("observe", "simulate", "approve", "enforce")
+                if not self.adapter.simulated else ("observe", "simulate", "approve"))
 
     def observe(self, tenant_id):
         return bool(self._settings.get(tenant_id, {}).get("observe_only", False))
 
+    def enforcing(self, tenant_id):
+        return (not self.adapter.simulated
+                and bool(self._settings.get(tenant_id, {}).get("enforce_blocks", False)))
+
     def mode(self, tenant_id):
         """observe: report only. simulate: record what would be done. approve: like
-        simulate, but blocks wait for a person."""
+        simulate, but blocks wait for a person. enforce: carry out blocks for real."""
         if self.observe(tenant_id):
             return "observe"
+        if self.enforcing(tenant_id):
+            return "enforce"
         return "approve" if self.approval_required(tenant_id) else "simulate"
 
     def set_mode(self, tenant_id, mode, now=None):
-        """Returns (previous mode, restrictions ended). Moving to observe ends every
-        restriction of the project. Leaving approve cancels its pending approvals."""
+        """Returns (previous mode, restrictions ended). Moving to observe or away from
+        enforce ends every restriction of the project. Leaving approve cancels its
+        pending approvals."""
         if mode not in self.MODES:
             raise ValueError(f"mode must be one of: {', '.join(self.MODES)}")
+        if mode == "enforce" and self.adapter.simulated:
+            raise ValueError("real enforcement is not available without a real adapter")
         now = time.time() if now is None else now
         with self._lock:
             previous = self.mode(tenant_id)
@@ -197,21 +308,28 @@ class ResponseEngine:
                 return previous, 0
             settings = self._settings.setdefault(tenant_id, {})
             settings["observe_only"] = mode == "observe"
+            settings["enforce_blocks"] = mode == "enforce"
             settings["approve_blocks"] = mode == "approve"
             self._persist("settings_changed", tenant_id, settings["approve_blocks"],
-                          settings["observe_only"])
-            ended = self._end_restrictions(tenant_id, now) if mode == "observe" else 0
+                          settings["observe_only"], settings["enforce_blocks"])
+            leaving_enforce = previous == "enforce" and mode != "enforce"
+            if mode == "observe" or leaving_enforce:
+                reason = "observe_mode" if mode == "observe" else "enforce_disabled"
+                ended = self._end_restrictions(tenant_id, now, reason)
+            else:
+                ended = 0
             if previous == "approve" or mode == "observe":
                 self._cancel_pending(tenant_id, now)
             return previous, ended
 
-    def _end_restrictions(self, tenant_id, now):
+    def _end_restrictions(self, tenant_id, now, reason="observe_mode"):
         ended = 0
         for key, r in list(self._restrictions.items()):
             if key[0] == tenant_id:
+                if not self._call_revert(r, not r.simulated, now):
+                    continue
                 del self._restrictions[key]
-                self.adapter.revert(r)
-                self._persist("restriction_ended", r, "observe_mode", now)
+                self._persist("restriction_ended", r, reason, now)
                 ended += 1
         return ended
 
@@ -225,7 +343,7 @@ class ResponseEngine:
         with self._lock:
             self._settings.setdefault(tenant_id, {})["approve_blocks"] = bool(required)
             self._persist("settings_changed", tenant_id, bool(required),
-                          self.observe(tenant_id))
+                          self.observe(tenant_id), self.enforcing(tenant_id))
             self._log(tenant_id, "approval_setting_changed", actor=actor,
                       required=bool(required))
 
@@ -252,19 +370,26 @@ class ResponseEngine:
                 return None
             if self._is_allowed(tenant_id, source_ip):
                 raise ValueError("source is on the allowlist; remove it first to block it")
+            real = (not p.get("simulated", True) and not self.adapter.simulated
+                    and self.enforcing(tenant_id))
+            restriction = Restriction(
+                tenant_id, system_id, source_ip, "temp_block", p["risk_score"],
+                p["reasons"], now, now + p["block_minutes"] * 60, not real)
+            current = self._restrictions.get(key)
+            if current and not self._call_revert(current, not current.simulated, now):
+                raise EnforcementError("could not replace existing restriction; "
+                                       "approval stays pending")
+            if not self._call_enforce(restriction, real, now):
+                if current is not None:
+                    self._restrictions.pop(key, None)
+                    self._persist("restriction_ended", current, "replaced", now)
+                raise EnforcementError("could not apply real enforcement; approval stays pending")
             del self._pending[key]
             self._persist("approval_resolved", tenant_id, system_id, source_ip, "approved", now,
                           actor)
-            restriction = Restriction(
-                tenant_id, system_id, source_ip, "temp_block", p["risk_score"],
-                p["reasons"], now, now + p["block_minutes"] * 60,
-                p["simulated"] or self.adapter.simulated)
-            current = self._restrictions.get(key)
-            if current:
-                self.adapter.revert(current)
+            if current is not None:
                 self._persist("restriction_ended", current, "replaced", now)
             self._restrictions[key] = restriction
-            self.adapter.enforce(restriction)
             self._persist("restriction_created", restriction)
             self._block_times.setdefault(tenant_id, deque()).append(now)
             self._log(tenant_id, "approval_granted", actor=actor, system_id=system_id,
@@ -297,11 +422,15 @@ class ResponseEngine:
 
     def unblock(self, tenant_id, system_id, source_ip, actor=None):
         with self._lock:
-            r = self._restrictions.pop((tenant_id, system_id, source_ip), None)
+            key = (tenant_id, system_id, source_ip)
+            r = self._restrictions.get(key)
             if r is None:
                 return False
-            self.adapter.revert(r)
-            self._persist("restriction_ended", r, "admin_unblocked", time.time())
+            now = time.time()
+            if not self._call_revert(r, not r.simulated, now):
+                return False
+            del self._restrictions[key]
+            self._persist("restriction_ended", r, "admin_unblocked", now)
             self._log(tenant_id, "restriction_removed_by_admin", actor=actor, system_id=system_id,
                       source_ip=source_ip, action=r.action)
             return True
@@ -328,8 +457,9 @@ class ResponseEngine:
                 del self._dismissed[key]
         for key, r in list(self._restrictions.items()):
             if r.expires_at <= now:
+                if not self._call_revert(r, not r.simulated, now):
+                    continue
                 del self._restrictions[key]
-                self.adapter.revert(r)
                 self._persist("restriction_ended", r, "expired", now)
                 self._log(r.tenant_id, "restriction_expired", system_id=r.system_id,
                           source_ip=r.source_ip, action=r.action)
@@ -349,10 +479,10 @@ class ResponseEngine:
         self._log_seen[key] = now
         self._log(tenant_id, event, **fields)
 
-    def _final(self, decision, action, block_minutes):
-        # The simulated flag can only be False if BOTH the policy and the adapter are real.
+    def _final(self, decision, action, block_minutes, real=False):
+        # The simulated flag can only be False when a real adapter is enforcing this project.
         return replace(decision, action=action, block_minutes=block_minutes,
-                       simulated=decision.simulated or self.adapter.simulated)
+                       simulated=not real)
 
     @staticmethod
     def _minutes_left(r, now):
@@ -388,6 +518,7 @@ class ResponseEngine:
                     info["state"] = "observed"
                 return self._final(decision, "log", 0), info
 
+            real_enforcement = (not self.adapter.simulated and self.enforcing(tenant_id))
             current = self._restrictions.get(key)
             wanted = decision.action
 
@@ -397,14 +528,16 @@ class ResponseEngine:
                     info.update(state="restriction_in_force",
                                 expires_at=iso(current.expires_at))
                     return self._final(decision, current.action,
-                                       self._minutes_left(current, now)), info
+                                       self._minutes_left(current, now),
+                                       real=not current.simulated), info
                 return self._final(decision, "log", 0), info
 
             # 3. An equal or stronger restriction is already active: do not extend it.
             if current and RANK[current.action] >= RANK[wanted]:
                 info.update(state="already_active", expires_at=iso(current.expires_at))
                 return self._final(decision, current.action,
-                                   self._minutes_left(current, now)), info
+                                   self._minutes_left(current, now),
+                                   real=not current.simulated), info
 
             # 4. Block cap: too many new blocks this minute, so downgrade to rate limit.
             capped = False
@@ -421,7 +554,8 @@ class ResponseEngine:
                         info.update(state="already_active",
                                     expires_at=iso(current.expires_at))
                         return self._final(decision, current.action,
-                                           self._minutes_left(current, now)), info
+                                           self._minutes_left(current, now),
+                                           real=not current.simulated), info
 
             # 4b. Blocks may need a human decision first. Meanwhile: rate limit.
             pending_state = None
@@ -434,7 +568,7 @@ class ResponseEngine:
                             "system_id": system_id, "source_ip": source_ip,
                             "risk_score": decision.risk_score, "reasons": reasons,
                             "block_minutes": max(decision.block_minutes, 1),
-                            "simulated": decision.simulated or self.adapter.simulated,
+                            "simulated": not real_enforcement,
                             "requested_at": now,
                             "expires_at": now + APPROVAL_TTL_MINUTES * 60}
                         self._pending[key] = pending
@@ -446,7 +580,8 @@ class ResponseEngine:
                 if current and RANK[current.action] >= RANK[wanted]:
                     info.update(state=pending_state, expires_at=iso(current.expires_at))
                     return self._final(decision, current.action,
-                                       self._minutes_left(current, now)), info
+                                       self._minutes_left(current, now),
+                                       real=not current.simulated), info
 
             # 5. Create the restriction, always with an expiry.
             if wanted == "temp_block":
@@ -455,12 +590,16 @@ class ResponseEngine:
                 minutes = RATE_LIMIT_MINUTES
             restriction = Restriction(
                 tenant_id, system_id, source_ip, wanted, decision.risk_score, reasons,
-                now, now + minutes * 60, decision.simulated or self.adapter.simulated)
+                now, now + minutes * 60, not real_enforcement)
             if current:
-                self.adapter.revert(current)
+                if not self._call_revert(current, not current.simulated, now):
+                    info.update(state="enforcement_failed", failed_action=wanted)
+                    return self._final(decision, "log", 0), info
                 self._persist("restriction_ended", current, "replaced", now)
+            if not self._call_enforce(restriction, real_enforcement, now):
+                info.update(state="enforcement_failed", failed_action=wanted)
+                return self._final(decision, "log", 0), info
             self._restrictions[key] = restriction
-            self.adapter.enforce(restriction)
             self._persist("restriction_created", restriction)
             if wanted == "temp_block":
                 self._block_times[tenant_id].append(now)
@@ -478,7 +617,26 @@ class ResponseEngine:
                       source_ip=source_ip, action=wanted, risk_score=decision.risk_score,
                       simulated=restriction.simulated, state=state)
             return self._final(decision, wanted,
-                               minutes if wanted == "temp_block" else 0), info
+                               minutes if wanted == "temp_block" else 0,
+                               real=real_enforcement), info
+
+
+def adapter_from_env():
+    """Build the configured real adapter, or keep the safe simulated default."""
+    enforce = os.environ.get("CYBERSHIELD_ENFORCE_COMMAND", "").strip()
+    if not enforce:
+        return SimulatedAdapter()
+    revert = os.environ.get("CYBERSHIELD_REVERT_COMMAND", "").strip()
+    if not revert:
+        log.error("CYBERSHIELD_ENFORCE_COMMAND is set without CYBERSHIELD_REVERT_COMMAND; "
+                  "keeping simulation mode")
+        return SimulatedAdapter()
+    try:
+        timeout = float(os.environ.get("CYBERSHIELD_ENFORCE_TIMEOUT", "5"))
+        return CommandAdapter(enforce, revert, timeout=timeout)
+    except Exception:
+        log.exception("could not configure real enforcement; keeping simulation mode")
+        return SimulatedAdapter()
 
 
 engine = ResponseEngine()

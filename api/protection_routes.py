@@ -31,9 +31,13 @@ MODES = [
                     "Meanwhile the source is rate limited."},
     {"id": "enforce", "label": "Enforce", "available": False,
      "description": "Blocks are carried out for real.",
-     "reason": "Real enforcement is not available yet: it arrives with lab-verified "
-               "adapters (Phase 9) and will require evidence from this project."},
+     "reason": "Real enforcement is not available yet: configure lab-verified enforcement "
+               "commands and satisfy this project's evidence gate."},
 ]
+ENFORCEMENT_MIN_EVENTS = 10
+ENFORCEMENT_MIN_ALERTS = 1
+ENFORCEMENT_MIN_APPROVALS = 1
+ENFORCEMENT_MAX_REJECTION_RATE = 0.25
 
 
 class ModeBody(BaseModel):
@@ -64,9 +68,61 @@ def readiness(db: Session, project_id: str) -> dict:
             if decided else None}
 
 
+def enforcement_gate(facts: dict) -> dict:
+    """Evidence a project must show before its owner can turn on real enforcement."""
+    missing = []
+    if not facts["has_api_key"]:
+        missing.append("an active API key")
+    if facts["events_received"] < ENFORCEMENT_MIN_EVENTS:
+        missing.append(f"at least {ENFORCEMENT_MIN_EVENTS} received events")
+    if facts["alerts_last_30_days"] < ENFORCEMENT_MIN_ALERTS:
+        missing.append(f"at least {ENFORCEMENT_MIN_ALERTS} alert in the last 30 days")
+    if facts["approvals_decided"] < ENFORCEMENT_MIN_APPROVALS:
+        missing.append(f"at least {ENFORCEMENT_MIN_APPROVALS} decided approval")
+    if (facts["rejection_rate"] is not None
+            and facts["rejection_rate"] > ENFORCEMENT_MAX_REJECTION_RATE):
+        missing.append(f"a rejection rate at or below "
+                       f"{round(ENFORCEMENT_MAX_REJECTION_RATE * 100)}%")
+    return {"ready": not missing, "missing": missing,
+            "requirements": {"min_events": ENFORCEMENT_MIN_EVENTS,
+                             "min_alerts_30_days": ENFORCEMENT_MIN_ALERTS,
+                             "min_approvals_decided": ENFORCEMENT_MIN_APPROVALS,
+                             "max_rejection_rate": ENFORCEMENT_MAX_REJECTION_RATE}}
+
+
+def modes_for(adapter_real: bool, gate: dict) -> list:
+    modes = []
+    for raw in MODES:
+        item = dict(raw)
+        if item["id"] == "enforce":
+            item["available"] = adapter_real and gate["ready"]
+            if not adapter_real:
+                item["reason"] = (
+                    "Real enforcement is not available yet: configure lab-verified "
+                    "CYBERSHIELD_ENFORCE_COMMAND and CYBERSHIELD_REVERT_COMMAND adapters.")
+            elif not gate["ready"]:
+                item["reason"] = (
+                    "Real enforcement is not available for this project yet: "
+                    + ", ".join(gate["missing"]) + ".")
+            else:
+                item.pop("reason", None)
+                item["description"] = (
+                    "Blocks are carried out for real through the configured enforcement "
+                    "adapter.")
+        modes.append(item)
+    return modes
+
+
 def protection_state(db: Session, project_id: str) -> dict:
-    return {"mode": engine.mode(project_id), "modes": MODES, "enforcement_available": False,
-            "readiness": readiness(db, project_id)}
+    facts = readiness(db, project_id)
+    gate = enforcement_gate(facts)
+    adapter_real = not engine.adapter.simulated
+    return {"mode": engine.mode(project_id),
+            "modes": modes_for(adapter_real, gate),
+            "enforcement_available": adapter_real and gate["ready"],
+            "enforcement_adapter": ("real" if adapter_real else "simulated"),
+            "enforcement_gate": gate,
+            "readiness": facts}
 
 
 def notify_state(db: Session, project_id: str) -> dict:
@@ -86,7 +142,16 @@ def get_protection(ctx: ProjectContext = Depends(reader), db: Session = Depends(
 def set_protection(body: ModeBody, ctx: ProjectContext = Depends(manager),
                    db: Session = Depends(get_db)):
     if body.mode == "enforce":
-        raise HTTPException(status_code=409, detail="Real enforcement is not available yet")
+        gate = enforcement_gate(readiness(db, ctx.project_id))
+        if engine.adapter.simulated:
+            raise HTTPException(
+                status_code=409,
+                detail="Real enforcement is not available yet: configure a real enforcement adapter")
+        if not gate["ready"]:
+            raise HTTPException(
+                status_code=409,
+                detail="Real enforcement is not available for this project yet: "
+                       + ", ".join(gate["missing"]))
     if body.mode not in engine.MODES:
         raise HTTPException(status_code=422,
                             detail=f"mode must be one of: {', '.join(engine.MODES)}")
@@ -118,6 +183,7 @@ def set_notifications(body: NotifyBody, ctx: ProjectContext = Depends(manager),
         row = TenantSettings(tenant_id=ctx.project_id,
                              approve_blocks=engine.approval_required(ctx.project_id),
                              observe_only=engine.observe(ctx.project_id),
+                             enforce_blocks=engine.enforcing(ctx.project_id),
                              notify_approvals=True, notify_blocks=True)
         db.add(row)
     changed = {}
